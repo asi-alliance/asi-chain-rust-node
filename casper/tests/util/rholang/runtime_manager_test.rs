@@ -39,6 +39,9 @@ use rspace_plus_plus::rspace::history::Either;
 use crate::util::genesis_builder::GenesisContext;
 use crate::util::rholang::resources::with_runtime_manager;
 
+/// Covers bridge.rho's charges before its refunds settle (about 1.4M).
+const BRIDGE_PHLO_LIMIT: i64 = 2_000_000;
+
 enum SystemDeployReplayResult<A> {
     ReplaySucceeded {
         state_hash: StateHash,
@@ -794,7 +797,7 @@ where
     F: Fn(&S::Result) -> bool,
     <S as SystemDeployTrait>::Result: PartialEq,
 {
-    let runtime = runtime_manager.spawn_runtime().await.unwrap();
+    let runtime = runtime_manager.spawn_runtime(start_state).await.unwrap();
     {
         runtime
             .set_block_data(BlockData {
@@ -820,7 +823,10 @@ where
         } => {
             result_assertion(&play_result);
 
-            let replay_runtime = runtime_manager.spawn_replay_runtime().await.unwrap();
+            let replay_runtime = runtime_manager
+                .spawn_replay_runtime(start_state, false)
+                .await
+                .unwrap();
             {
                 replay_runtime
                     .set_block_data(BlockData {
@@ -1340,7 +1346,10 @@ async fn compute_state_should_charge_for_parsing_and_execution() {
             )
             .unwrap();
 
-            let runtime = runtime_manager.spawn_runtime().await.unwrap();
+            let runtime = runtime_manager
+                .spawn_runtime(&genesis_block.body.state.post_state_hash)
+                .await
+                .unwrap();
             runtime.cost.set(inital_phlo.clone());
             let term = Compiler::source_to_adt(&deploy.data.term).unwrap();
             let _ = runtime.inj(term, Env::new(), rand).await;
@@ -2095,6 +2104,44 @@ async fn joins_should_be_replayed_correctly() {
     .unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_deploys_unused_comm_events_do_not_reach_the_block_checkpoint() {
+    with_runtime_manager(
+        |runtime_manager, _genesis_context, genesis_block| async move {
+            let genesis_state = genesis_block.body.state.post_state_hash;
+
+            let mut play = runtime_manager.spawn_runtime(&genesis_state).await.unwrap();
+            let played = play
+                .evaluate(
+                    "new c in { c!(1) | for (_ <- c) { Nil } }",
+                    Cost::create(1_000_000, "play"),
+                    HashMap::new(),
+                    Blake2b512Random::create_from_bytes(&[0]),
+                )
+                .await
+                .unwrap();
+            assert!(played.errors.is_empty(), "{:?}", played.errors);
+            let log = play.take_event_log().await;
+
+            let mut replay = ReplayRuntimeOps::new_from_runtime(
+                runtime_manager
+                    .spawn_replay_runtime(&genesis_state, false)
+                    .await
+                    .unwrap(),
+            );
+            replay.runtime_ops.runtime.rig(log).await.unwrap();
+
+            replay
+                .check_replay_data_with_fix(false)
+                .await
+                .expect("a failed deploy may leave its recorded COMM events unconsumed");
+            replay.runtime_ops.runtime.create_checkpoint().await;
+        },
+    )
+    .await
+    .unwrap();
+}
+
 /// Reproduce ReplayCostMismatch with duplicate channel sends (bridge.rho pattern).
 ///
 /// Uses two independent RuntimeManagers sharing the same genesis RSpace scope.
@@ -2126,7 +2173,7 @@ async fn replay_on_independent_runtime_should_match_play_cost_for_duplicate_send
 
         let deploy = construct_deploy::source_deploy_now_full(
             bridge_rho.clone(),
-            None,
+            Some(BRIDGE_PHLO_LIMIT),
             None,
             None,
             None,
@@ -2234,8 +2281,15 @@ async fn cross_deploy_bridge_full_admin_flow() {
     // Step 1: Deploy bridge.rho
     tracing::info!("Step 1: Deploying bridge.rho");
     block_number += 1;
-    let deploy1 =
-        construct_deploy::source_deploy_now_full(bridge_rho, None, None, None, None, None).unwrap();
+    let deploy1 = construct_deploy::source_deploy_now_full(
+        bridge_rho,
+        Some(BRIDGE_PHLO_LIMIT),
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
 
     let (post_state_1, pd1_vec, _) = rm
         .compute_state(
@@ -2610,8 +2664,15 @@ async fn bridge_query_survives_multi_parent_merge() {
     .expect("Failed to read bridge.rho");
 
     // --- Block A: bridge deploy from genesis ---
-    let bridge_deploy =
-        construct_deploy::source_deploy_now_full(bridge_rho, None, None, None, None, None).unwrap();
+    let bridge_deploy = construct_deploy::source_deploy_now_full(
+        bridge_rho,
+        Some(BRIDGE_PHLO_LIMIT),
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
 
     let block_a_raw = block_implicits::get_random_block(
         Some(1),
@@ -2981,7 +3042,7 @@ async fn concurrent_registry_inserts_should_not_conflict() {
     // --- Block A: bridge deploy from genesis (funded deployer A) ---
     let deploy_a = construct_deploy::source_deploy_now_full(
         bridge_rho.clone(),
-        None,
+        Some(BRIDGE_PHLO_LIMIT),
         None,
         Some(key_a),
         None,
@@ -3050,9 +3111,15 @@ async fn concurrent_registry_inserts_should_not_conflict() {
         .expect("dag A");
 
     // --- Block B: second bridge deploy from genesis (sibling branch, funded deployer B) ---
-    let deploy_b =
-        construct_deploy::source_deploy_now_full(bridge_rho, None, None, Some(key_b), None, None)
-            .unwrap();
+    let deploy_b = construct_deploy::source_deploy_now_full(
+        bridge_rho,
+        Some(BRIDGE_PHLO_LIMIT),
+        None,
+        Some(key_b),
+        None,
+        None,
+    )
+    .unwrap();
 
     let block_b_raw = block_implicits::get_random_block(
         Some(1),
@@ -3439,13 +3506,8 @@ in {
                 .to_string();
 
             // Checkpoint via a fresh runtime so exploratory deploy can see the state
-            let runtime = runtime_manager.spawn_runtime().await.unwrap();
+            let runtime = runtime_manager.spawn_runtime(&genesis_state).await.unwrap();
             let mut runtime_ops = RuntimeOps::new(runtime);
-            runtime_ops
-                .runtime
-                .reset(&Blake2b256Hash::from_bytes_prost(&genesis_state))
-                .await
-                .expect("reset");
             let eval_result = runtime_ops.evaluate(&deploy).await.expect("evaluate");
             assert!(
                 eval_result.errors.is_empty(),
@@ -3763,7 +3825,7 @@ new deployId(`rho:system:deployId`) in {
     // ── Block A: bridge deployed by key_a, parent = genesis ──
     let deploy_a = construct_deploy::source_deploy_now_full(
         bridge_rho.clone(),
-        None,
+        Some(BRIDGE_PHLO_LIMIT),
         None,
         Some(key_a.clone()),
         None,
@@ -3822,7 +3884,7 @@ new deployId(`rho:system:deployId`) in {
     // ── Block B: bridge deployed by key_b, parent = genesis (sibling of A) ──
     let deploy_b = construct_deploy::source_deploy_now_full(
         bridge_rho,
-        None,
+        Some(BRIDGE_PHLO_LIMIT),
         None,
         Some(key_b.clone()),
         None,
@@ -4179,6 +4241,7 @@ async fn consensus_parameters_round_trip_through_genesis() {
     parameters.2.proof_of_stake.deploy_lifespan = 70;
     parameters.2.proof_of_stake.min_phlo_price = (3).into();
     parameters.2.proof_of_stake.epoch_length = 9;
+    parameters.2.proof_of_stake.quarantine_length = 23;
     parameters.2.proof_of_stake.max_phlo_limit = 7_000_000;
 
     let genesis_context = GenesisBuilder::new()
@@ -4207,6 +4270,7 @@ async fn consensus_parameters_round_trip_through_genesis() {
             deploy_lifespan: 70,
             min_phlo_price: 3.into(),
             epoch_length: 9,
+            quarantine_length: 23,
             max_phlo_limit: 7_000_000,
         }),
         "genesis must bake the consensus parameters into the PoS contract and \
@@ -4314,6 +4378,7 @@ async fn consensus_parameters_are_adopted_from_chain_over_local_config() {
     parameters.2.proof_of_stake.deploy_lifespan = 70;
     parameters.2.proof_of_stake.min_phlo_price = (3).into();
     parameters.2.proof_of_stake.epoch_length = 9;
+    parameters.2.proof_of_stake.quarantine_length = 23;
     parameters.2.proof_of_stake.max_phlo_limit = 7_000_000;
 
     let genesis_context = GenesisBuilder::new()
@@ -4348,6 +4413,7 @@ async fn consensus_parameters_are_adopted_from_chain_over_local_config() {
     local_conf.deploy_lifespan = 50;
     local_conf.min_phlo_price = (1).into();
     local_conf.epoch_length = 10000;
+    local_conf.quarantine_length = 10000;
     local_conf.max_phlo_limit = 20_000_000;
 
     let casper = hash_set_casper(
@@ -4374,11 +4440,36 @@ async fn consensus_parameters_are_adopted_from_chain_over_local_config() {
             adopted.deploy_lifespan,
             adopted.min_phlo_price.clone(),
             adopted.epoch_length,
+            adopted.quarantine_length,
             adopted.max_phlo_limit
         ),
-        (21, 70, 3.into(), 9, 7_000_000),
+        (21, 70, 3.into(), 9, 23, 7_000_000),
         "the on-chain consensus parameters must be adopted over local configuration"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn consensus_parameters_preserve_a_zero_quarantine_length() {
+    use crate::util::genesis_builder::GenesisBuilder;
+    use crate::util::rholang::resources::{
+        mk_runtime_manager_with_history_at, mk_test_rnode_store_manager_from_genesis,
+    };
+
+    let mut parameters = GenesisBuilder::build_genesis_parameters_with_defaults(None, Some(4));
+    parameters.2.proof_of_stake.quarantine_length = 0;
+    let genesis_context = GenesisBuilder::new()
+        .build_genesis_with_parameters(Some(parameters))
+        .await
+        .expect("genesis with a zero quarantine length");
+    let mut kvm = mk_test_rnode_store_manager_from_genesis(&genesis_context);
+    let (runtime_manager, _history) = mk_runtime_manager_with_history_at(&mut *kvm).await;
+
+    let parameters = runtime_manager
+        .get_consensus_parameters(&genesis_context.genesis_block.body.state.post_state_hash)
+        .await
+        .expect("on-chain consensus parameters")
+        .expect("genesis exposes consensus parameters");
+    assert_eq!(parameters.quarantine_length, 0);
 }
 
 /// Strict exploratory-query regression (PR #122 review r3588246166): the
@@ -4400,7 +4491,7 @@ async fn strict_exploratory_query_propagates_execution_failure() {
             let failing_par =
                 Compiler::source_to_adt(failing_source).expect("compile failing term");
 
-            let runtime = runtime_manager.spawn_runtime().await.unwrap();
+            let runtime = runtime_manager.spawn_runtime(&post_state).await.unwrap();
             let mut ops = RuntimeOps::new(runtime);
 
             // Lenient path (display/API callers): degrades to an empty result.
