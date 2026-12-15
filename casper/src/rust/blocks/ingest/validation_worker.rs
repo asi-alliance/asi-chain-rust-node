@@ -1,7 +1,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use block_storage::rust::dag::block_dag_key_value_storage::{BlockDagKeyValueStorage, InsertMode};
+use block_storage::rust::dag::block_dag_key_value_storage::{
+    BlockDagKeyValueStorage, InsertMode, KeyValueDagRepresentation,
+};
 use block_storage::rust::key_value_block_store::KeyValueBlockStore;
 use comm::rust::rp::connect::ConnectionsCell;
 use comm::rust::rp::rp_conf::RPConf;
@@ -16,9 +18,8 @@ use shared::rust::store::key_value_store::MissingBlockContext;
 use tokio::sync::{mpsc, Semaphore};
 
 use super::ingest_state::WorkOutcome;
-use super::ingest_step::IngestStep;
 use crate::rust::block_status::{BlockError, InvalidBlock};
-use crate::rust::casper::Casper;
+use crate::rust::casper::{Casper, IncomingValidation};
 use crate::rust::errors::CasperError;
 // The block processor's source label is part of the exported names that the
 // monitoring rules read.
@@ -205,34 +206,8 @@ impl<T: TransportLayer + Send + Sync + 'static> Validation<T> {
         metrics::histogram!(BLOCK_SIZE_METRIC, "source" => BLOCK_PROCESSOR_METRICS_SOURCE)
             .record(block.to_proto().encoded_len() as f64);
         let effective_anchor_number = casper.effective_anchor_number();
-        let mut snapshot = match IngestStep::ValidationSetup
-            .time_async(casper.get_snapshot())
-            .await
-        {
-            Ok(snapshot) => snapshot,
-            Err(CasperError::BlockNotHeld(missing, site)) => {
-                let guarded = guard_deferral(
-                    Either::Left(BlockError::Undecidable(missing.clone())),
-                    effective_anchor_number,
-                );
-                if !matches!(guarded, Either::Left(BlockError::Undecidable(_))) {
-                    return Err(CasperError::BlockNotHeld(missing, site));
-                }
-                tracing::warn!(
-                    "Snapshot for block {} needs {}, which this node does not hold. Walk: {}",
-                    PrettyPrinter::build_string_bytes(&block.block_hash),
-                    PrettyPrinter::build_string_bytes(&missing),
-                    site.accessor()
-                );
-                return Ok((guarded, WorkOutcome::AwaitingBlock(missing)));
-            }
-            Err(error) => return Err(error),
-        };
-
-        let status = IngestStep::Validation
-            .time_async(casper.validate(block, &mut snapshot))
-            .await?;
-        let status = match guard_deferral(status, effective_anchor_number) {
+        let IncomingValidation { dag, verdict } = casper.validate(block).await?;
+        let status = match guard_deferral(verdict?, effective_anchor_number) {
             // A storage failure says nothing about the block: it is retried,
             // never recorded as a verdict.
             Either::Left(BlockError::BlockException(CasperError::KvStoreError(error))) => {
@@ -269,7 +244,7 @@ impl<T: TransportLayer + Send + Sync + 'static> Validation<T> {
                 WorkOutcome::AwaitingState(root.clone())
             }
             Either::Left(BlockError::Invalid(invalid)) => {
-                self.judge_invalid(casper.as_ref(), block, invalid, &snapshot)?
+                self.judge_invalid(casper.as_ref(), block, invalid, &dag)?
             }
             // A block that raised an exception is recorded as an invalid
             // transaction, so blocks built on it are not stalled behind it.
@@ -283,7 +258,7 @@ impl<T: TransportLayer + Send + Sync + 'static> Validation<T> {
                     casper.as_ref(),
                     block,
                     &InvalidBlock::InvalidTransaction,
-                    &snapshot,
+                    &dag,
                 )?
             }
             // Not a verdict on the block: it is retried, and the blocks that
@@ -311,9 +286,9 @@ impl<T: TransportLayer + Send + Sync + 'static> Validation<T> {
         casper: &(dyn Casper + Send + Sync),
         block: &BlockMessage,
         invalid: &InvalidBlock,
-        snapshot: &crate::rust::casper::CasperSnapshot,
+        dag: &KeyValueDagRepresentation,
     ) -> Result<WorkOutcome, CasperError> {
-        casper.handle_invalid_block(block, invalid, &snapshot.dag)?;
+        casper.handle_invalid_block(block, invalid, dag)?;
         self.announcer.announce(block);
         Ok(if self.dag.contains(&block.block_hash)? {
             WorkOutcome::Settled
@@ -484,14 +459,13 @@ mod tests {
 
         fn get_version(&self) -> i64 { 1 }
 
-        async fn validate(
-            &self,
-            _block: &BlockMessage,
-            _snapshot: &mut crate::rust::casper::CasperSnapshot,
-        ) -> Result<Either<BlockError, ValidBlock>, CasperError> {
-            Ok(Either::Left(BlockError::BlockException(
-                CasperError::KvStoreError(KvStoreError::IoError("disk read failed".into())),
-            )))
+        async fn validate(&self, _block: &BlockMessage) -> Result<IncomingValidation, CasperError> {
+            Ok(IncomingValidation {
+                dag: self.dag.get_representation()?,
+                verdict: Ok(Either::Left(BlockError::BlockException(
+                    CasperError::KvStoreError(KvStoreError::IoError("disk read failed".into())),
+                ))),
+            })
         }
 
         async fn validate_self_created(

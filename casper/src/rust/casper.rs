@@ -131,6 +131,11 @@ impl Display for DeployError {
     }
 }
 
+pub struct IncomingValidation {
+    pub dag: KeyValueDagRepresentation,
+    pub verdict: Result<crate::rust::ValidBlockProcessing, CasperError>,
+}
+
 #[async_trait]
 pub trait Casper {
     async fn get_snapshot(&self) -> Result<CasperSnapshot, CasperError>;
@@ -178,11 +183,7 @@ pub trait Casper {
 
     fn get_version(&self) -> i64;
 
-    async fn validate(
-        &self,
-        block: &BlockMessage,
-        snapshot: &mut CasperSnapshot,
-    ) -> Result<Either<BlockError, ValidBlock>, CasperError>;
+    async fn validate(&self, block: &BlockMessage) -> Result<IncomingValidation, CasperError>;
 
     /// Validate a self-created block, skipping the expensive checkpoint replay and bonds_cache
     /// steps since both were already computed during `block_creator::create`.
@@ -517,8 +518,7 @@ pub async fn hash_set_casper(
 
 /**
  * Casper snapshot is a state that is changing in discrete manner with each new block added.
- * This class represents full information about the state. It is required for creating new blocks
- * as well as for validating blocks.
+ * It captures the state used to create a local block.
  */
 #[derive(Clone)]
 pub struct CasperSnapshot {
@@ -553,6 +553,23 @@ pub struct CasperSnapshot {
     /// The genesis block hash: the chain every block of this node's shard
     /// names in its header.
     pub chain_id: BlockHash,
+}
+
+pub trait BlockValidationContext: Send + Sync {
+    fn dag(&self) -> &KeyValueDagRepresentation;
+    fn chain_id(&self) -> &BlockHash;
+    fn last_finalized_block(&self) -> &BlockHash;
+    fn shard_conf(&self) -> &CasperShardConf;
+}
+
+impl BlockValidationContext for CasperSnapshot {
+    fn dag(&self) -> &KeyValueDagRepresentation { &self.dag }
+
+    fn chain_id(&self) -> &BlockHash { &self.chain_id }
+
+    fn last_finalized_block(&self) -> &BlockHash { &self.last_finalized_block }
+
+    fn shard_conf(&self) -> &CasperShardConf { &self.on_chain_state.shard_conf }
 }
 
 impl CasperSnapshot {
@@ -956,12 +973,11 @@ pub mod test_helpers {
 
         fn get_version(&self) -> i64 { 1 }
 
-        async fn validate(
-            &self,
-            _block: &BlockMessage,
-            _snapshot: &mut CasperSnapshot,
-        ) -> Result<Either<BlockError, ValidBlock>, CasperError> {
-            Ok(Either::Right(ValidBlock::Valid))
+        async fn validate(&self, _block: &BlockMessage) -> Result<IncomingValidation, CasperError> {
+            Ok(IncomingValidation {
+                dag: self.snapshot.dag.clone(),
+                verdict: Ok(Either::Right(ValidBlock::Valid)),
+            })
         }
 
         async fn validate_self_created(
