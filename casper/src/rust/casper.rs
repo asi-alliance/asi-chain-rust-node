@@ -72,6 +72,11 @@ pub enum DeployError {
         required: u64,
         limit: u64,
     },
+    /// The deploy LMDB environment is at its configured map size and cannot
+    /// accept more writes. Returned when admission had headroom in the
+    /// configured pool limits but the underlying store already reached its
+    /// map ceiling (see issue #1256). Treated as a retryable 503 by the API.
+    PoolStorageFull,
     AdmissionBusy,
 }
 
@@ -122,6 +127,10 @@ impl Display for DeployError {
                 f,
                 "deploy_pool_busy: {} would require {}, above the configured limit {}. Retry later or submit to another validator.",
                 resource, required, limit
+            ),
+            DeployError::PoolStorageFull => write!(
+                f,
+                "deploy_pool_busy: deploy storage reached its LMDB map size (MDB_MAP_FULL). Retry later or submit to another validator."
             ),
             DeployError::AdmissionBusy => write!(
                 f,
@@ -488,6 +497,7 @@ pub async fn hash_set_casper(
         ),
         deploy_storage: Arc::new(deploy_storage),
         shard_conf: casper_shard_conf,
+        effective_anchor: effective_anchor.clone(),
     };
     Ok(MultiParentCasperImpl {
         observer: finalization.observer.clone(),
@@ -496,6 +506,7 @@ pub async fn hash_set_casper(
         event_publisher: finalization.event_publisher.clone(),
         runtime_manager: finalization.runtime_manager.clone(),
         estimator,
+        main_chain_tips: Default::default(),
         block_store: finalization.block_store.clone(),
         block_dag_storage: finalization.block_dag_storage.clone(),
         deploy_storage: finalization.deploy_storage.clone(),
@@ -513,6 +524,8 @@ pub async fn hash_set_casper(
             MultiParentCasperImpl::MAX_JUDGED_TWINS,
         )),
         committee_exit_proofs: Arc::new(dashmap::DashMap::new()),
+        pending_deploys_view: Arc::new(parking_lot::Mutex::new(None)),
+        pending_deploys_refresh: Arc::new(tokio::sync::Mutex::new(())),
     })
 }
 

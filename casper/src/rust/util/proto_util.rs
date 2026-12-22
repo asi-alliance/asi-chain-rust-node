@@ -32,22 +32,27 @@ pub fn get_main_chain_until_depth(
     mut acc: Vec<BlockMessage>,
     depth: i32,
 ) -> Result<Vec<BlockMessage>, KvStoreError> {
-    let parents_hashes = parent_hashes(&estimate);
-    let maybe_main_parent_hash = parents_hashes.first();
+    let maybe_main_parent_hash = estimate.header.parents_hash_list.first();
     match maybe_main_parent_hash {
-        Some(main_parent_hash) => {
-            let updated_estimate = block_store.get_unsafe(main_parent_hash);
-            let depth_delta = block_number(&updated_estimate) - block_number(&estimate);
-            let new_depth = depth + depth_delta as i32;
-            if new_depth <= 0 {
+        Some(main_parent_hash) if depth > 1 => {
+            let updated_estimate =
+                block_store
+                    .get(main_parent_hash)?
+                    .ok_or_else(|| KvStoreError::MissingBlock {
+                        hash: main_parent_hash.clone(),
+                        context: MissingBlockContext::new("get_main_chain_until_depth"),
+                    })?;
+            let distance = block_number(&estimate).saturating_sub(block_number(&updated_estimate));
+            if distance <= 0 || distance >= i64::from(depth) {
                 acc.push(estimate);
                 Ok(acc)
             } else {
+                let new_depth = depth - distance as i32;
                 acc.push(estimate);
                 get_main_chain_until_depth(block_store, updated_estimate, acc, new_depth)
             }
         }
-        None => {
+        _ => {
             acc.push(estimate);
             Ok(acc)
         }

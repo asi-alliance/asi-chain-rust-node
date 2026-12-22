@@ -42,7 +42,9 @@ impl Casper for MultiParentCasperImpl {
     }
 
     async fn get_snapshot(&self) -> Result<CasperSnapshot, CasperError> {
-        super::snapshot::compute_snapshot(self).await
+        let snapshot = super::snapshot::compute_snapshot(self).await?;
+        super::block_admission::record_pending_deploys_view(self, &snapshot);
+        Ok(snapshot)
     }
 
     #[tracing::instrument(level = "info", skip(self, block), fields(block_hash = %PrettyPrinter::build_string_bytes(&block.block_hash)))]

@@ -26,12 +26,12 @@ use models::rust::block_hash::BlockHash;
 use models::rust::casper::pretty_printer::PrettyPrinter;
 use models::rust::casper::protocol::casper_message::{
     ApprovedBlock, BlockMessage, BlockPrunedResponse, CasperMessage, FloorCacheResponse,
-    StoreItemsMessage, StoreItemsMessageRequest,
+    StoreItemsMessage, StoreItemsMessageRequest, StoreItemsPrunedResponse,
 };
 use rspace_plus_plus::rspace::state::rspace_state_manager::RSpaceStateManager;
 use shared::rust::shared::f1r3fly_event::F1r3flyEvent;
 use shared::rust::shared::f1r3fly_events::F1r3flyEvents;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tokio::time::sleep;
 
 use crate::rust::blocks::ingest::block_ingest::IngestHandle;
@@ -61,6 +61,8 @@ use crate::rust::validator_identity::ValidatorIdentity;
 const FLOOR_CACHE_CHANNEL_CAPACITY: usize = 4;
 
 const BLOCK_PRUNED_CHANNEL_CAPACITY: usize = 256;
+
+const APPROVED_BLOCK_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
 /// The minimum local height at which the startup horizon probe is still
 /// within peers' body-prune window. Matches the GC formula used in
@@ -121,6 +123,7 @@ pub struct Initializing<T: TransportLayer + Send + Sync + Clone + 'static> {
     pub tuple_space_tx: Arc<Mutex<Option<mpsc::Sender<StoreItemsMessage>>>>,
     block_message_queue_pending: Arc<AtomicUsize>,
     tuple_space_queue_pending: Arc<AtomicUsize>,
+    pruned_replies: broadcast::Sender<StoreItemsPrunedResponse>,
     trim_state: bool,
     disable_state_exporter: bool,
 
@@ -128,10 +131,12 @@ pub struct Initializing<T: TransportLayer + Send + Sync + Clone + 'static> {
     start_requester: Arc<Mutex<bool>>,
     init_started_at: Arc<Mutex<Option<Instant>>>,
     no_approved_block_retries: Arc<Mutex<u64>>,
+    approved_block_retry_spawned: Arc<std::sync::atomic::AtomicBool>,
+    approved_block_retry_cancelled: Arc<std::sync::atomic::AtomicBool>,
     /// Restore attempts that got an approved block and failed to use it. Kept
     /// apart from `no_approved_block_retries`, which counts waiting for a peer
     /// to have an answer at all: these are bounded, that one is not.
-    restore_failures: Arc<Mutex<u64>>,
+    restore_retries: Arc<Mutex<RestoreRetries>>,
     /// Event publisher for F1r3fly events
     event_publisher: F1r3flyEvents,
 
@@ -292,6 +297,12 @@ fn is_permanent_restore_failure(err: &CasperError) -> bool {
     )
 }
 
+#[derive(Default)]
+struct RestoreRetries {
+    failures: u64,
+    highest_pruned_checkpoint: Option<i64>,
+}
+
 /// Land the shipped genesis block on a truncated node: verified against the
 /// learned register (claimed hash equals the register AND the content
 /// re-hashes to it), then stored and inserted finalized. Holding genesis
@@ -400,12 +411,18 @@ impl<T: TransportLayer + Send + Sync + Clone> Initializing<T> {
             tuple_space_tx: Arc::new(Mutex::new(Some(tuple_space_tx))),
             block_message_queue_pending: Arc::new(AtomicUsize::new(0)),
             tuple_space_queue_pending: Arc::new(AtomicUsize::new(0)),
+            pruned_replies: broadcast::channel(
+                crate::rust::engine::lfs_horizon_requester::MAX_IN_FLIGHT_REQUESTS,
+            )
+            .0,
             trim_state,
             disable_state_exporter,
             start_requester: Arc::new(Mutex::new(true)),
             init_started_at: Arc::new(Mutex::new(None)),
             no_approved_block_retries: Arc::new(Mutex::new(0)),
-            restore_failures: Arc::new(Mutex::new(0)),
+            approved_block_retry_spawned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            approved_block_retry_cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            restore_retries: Arc::new(Mutex::new(RestoreRetries::default())),
             event_publisher,
             engine_cell,
             runtime_manager,
@@ -431,6 +448,49 @@ impl<T: TransportLayer + Send + Sync + Clone> Initializing<T> {
         state
     }
 
+    fn spawn_approved_block_retry(&self)
+    where T: 'static {
+        use std::sync::atomic::Ordering;
+        if self
+            .approved_block_retry_spawned
+            .swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let transport = self.transport_layer.clone();
+        let rp_conf = self.rp_conf_ask.clone();
+        let trim_state = self.trim_state;
+        let start_requester = self.start_requester.clone();
+        let cancelled = self.approved_block_retry_cancelled.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(APPROVED_BLOCK_RETRY_INTERVAL).await;
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                let waiting = match start_requester.lock() {
+                    Ok(guard) => *guard,
+                    Err(_) => return,
+                };
+                if !waiting {
+                    continue;
+                }
+                tracing::info!(
+                    "Re-sending ApprovedBlockRequest: still waiting for a valid approved block"
+                );
+                if let Err(err) = transport
+                    .request_approved_block(&rp_conf, Some(trim_state))
+                    .await
+                {
+                    tracing::warn!(
+                        error = %err,
+                        "ApprovedBlockRequest retry failed; will try again on the next tick"
+                    );
+                }
+            }
+        });
+    }
+
     fn update_init_queue_metrics(&self) {
         metrics::gauge!(
             INIT_BLOCK_MESSAGE_QUEUE_PENDING_METRIC,
@@ -442,6 +502,13 @@ impl<T: TransportLayer + Send + Sync + Clone> Initializing<T> {
             "source" => CASPER_METRICS_SOURCE
         )
         .set(self.tuple_space_queue_pending.load(Ordering::Relaxed) as f64);
+    }
+}
+
+impl<T: TransportLayer + Send + Sync + Clone> Drop for Initializing<T> {
+    fn drop(&mut self) {
+        self.approved_block_retry_cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -466,10 +533,13 @@ impl<T: TransportLayer + Send + Sync + Clone + 'static> Engine for Initializing<
         // the ApprovedBlock was broadcast while this node was still in GenesisValidator state
         // (verifying the UnapprovedBlock). Without this, the node could get stuck forever
         // waiting for an ApprovedBlock that was already sent and dropped.
-        self.transport_layer
+        let first_send = self
+            .transport_layer
             .request_approved_block(&self.rp_conf_ask, Some(self.trim_state))
             .await
-            .map_err(CasperError::CommError)
+            .map_err(CasperError::CommError);
+        self.spawn_approved_block_retry();
+        first_send
     }
 
     async fn handle(&self, peer: PeerNode, msg: CasperMessage) -> Result<(), CasperError> {
@@ -512,6 +582,12 @@ impl<T: TransportLayer + Send + Sync + Clone + 'static> Engine for Initializing<
                     .request_approved_block(&self.rp_conf_ask, Some(self.trim_state))
                     .await
                     .map_err(CasperError::CommError)
+            }
+            CasperMessage::StoreItemsPrunedResponse(reply) => {
+                if self.rp_conf_ask.bootstrap.as_ref() == Some(&peer) {
+                    let _ = self.pruned_replies.send(reply);
+                }
+                Ok(())
             }
             CasperMessage::StoreItemsMessage(store_items_message) => {
                 // Tuple-space restore is bootstrap-only: every StoreItemsMessageRequest goes
@@ -676,11 +752,6 @@ impl<T: TransportLayer + Send + Sync + Clone> Initializing<T> {
                 "Valid approved block {} received. Restoring approved state.",
                 PrettyPrinter::build_string(CasperMessage::BlockMessage(block.clone()), true)
             );
-
-            initializing.block_dag_storage.insert(
-                block,
-                block_storage::rust::dag::block_dag_key_value_storage::InsertMode::Approved,
-            )?;
 
             initializing.request_approved_state(approved_block).await?;
 
@@ -851,7 +922,8 @@ impl<T: TransportLayer + Send + Sync + Clone> Initializing<T> {
             // therefore lost, and the engine waits forever for a restore that
             // already failed.
             if let Err(err) = handle_approved_block(self, &approved_block).await {
-                self.recover_from_restore_failure(err).await?;
+                let height = proto_util::block_number(&approved_block.candidate.block);
+                self.retry_restore(err, Some(height)).await?;
             }
         }
         Ok(())
@@ -865,29 +937,50 @@ impl<T: TransportLayer + Send + Sync + Clone> Initializing<T> {
     /// receivers, and `on_approved_block` closed the gate that lets an approved
     /// block start a restore at all. Both are restored before re-requesting.
     ///
-    /// Bounded, unlike the `NoApprovedBlockAvailable` retry. That one waits for a
-    /// peer that has no answer yet, and waiting is the right thing to do
-    /// indefinitely. This one had an answer and could not use it, which is a
-    /// fault to surface rather than to hide behind an endless loop.
-    ///
     /// A failure on the chain identity or the network is not retried at all:
     /// every retry repeats it (see `is_permanent_restore_failure`).
     pub async fn recover_from_restore_failure(&self, err: CasperError) -> Result<(), CasperError> {
+        self.retry_restore(err, None).await
+    }
+
+    async fn retry_restore(
+        &self,
+        err: CasperError,
+        checkpoint_height: Option<i64>,
+    ) -> Result<(), CasperError> {
         const MAX_RESTORE_ATTEMPTS: u64 = 3;
 
-        let attempts = {
-            let mut failures = self.restore_failures.lock().map_err(|_| {
-                CasperError::RuntimeError("Failed to acquire restore_failures lock".to_string())
+        let (attempts, checkpoint_advanced) = {
+            let mut retries = self.restore_retries.lock().map_err(|_| {
+                CasperError::RuntimeError("Failed to acquire restore_retries lock".to_string())
             })?;
-            *failures += 1;
-            *failures
+            let advanced_height = checkpoint_height.filter(|&height| {
+                matches!(err, CasperError::PrunedStatePath(_))
+                    && retries
+                        .highest_pruned_checkpoint
+                        .is_none_or(|highest| height > highest)
+            });
+            if let Some(height) = advanced_height {
+                retries.highest_pruned_checkpoint = Some(height);
+            } else {
+                retries.failures += 1;
+            }
+            (retries.failures, advanced_height.is_some())
         };
 
-        tracing::error!(
-            error = %err,
-            attempt = attempts,
-            "Approved-state restore failed; this node holds no state it can run on"
-        );
+        if checkpoint_advanced {
+            tracing::info!(
+                error = %err,
+                ?checkpoint_height,
+                "Approved checkpoint was pruned; requesting a replacement"
+            );
+        } else {
+            tracing::error!(
+                error = %err,
+                attempt = attempts,
+                "Approved-state restore failed; this node holds no state it can run on"
+            );
+        }
 
         if is_permanent_restore_failure(&err) {
             return Err(CasperError::RuntimeError(format!(
@@ -912,10 +1005,12 @@ impl<T: TransportLayer + Send + Sync + Clone> Initializing<T> {
             *requester = true;
         }
 
-        tracing::info!(
-            attempt = attempts,
-            "Re-requesting approved state after a failed restore"
-        );
+        if !checkpoint_advanced {
+            tracing::info!(
+                attempt = attempts,
+                "Re-requesting approved state after a failed restore"
+            );
+        }
         self.transport_layer
             .request_approved_block(&self.rp_conf_ask, Some(self.trim_state))
             .await
@@ -1059,8 +1154,11 @@ impl<T: TransportLayer + Send + Sync + Clone> Initializing<T> {
         let tuple_space_rx = self.tuple_space_rx.lock().unwrap().take().ok_or_else(|| {
             CasperError::RuntimeError("Tuple space receiver not available".to_string())
         })?;
-        let tuple_space_requester =
-            TupleSpaceRequester::new(&self.transport_layer, &self.rp_conf_ask);
+        let tuple_space_requester = TupleSpaceRequester::new(
+            &self.transport_layer,
+            &self.rp_conf_ask,
+            &self.pruned_replies,
+        );
 
         const LFS_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
         const LFS_SYNC_DEADLINE: Duration = Duration::from_secs(600);
@@ -1093,15 +1191,21 @@ impl<T: TransportLayer + Send + Sync + Clone> Initializing<T> {
         let (tuple_space_stream, tuple_space_err) = tuple_space_stream_result?;
 
         // **Scala equivalent**: `blockRequestAddDagStream = blockRequestStream.last.unNoneTerminate.evalMap { st => populateDag(...) }`
-        // Process block request stream and return the final state for later DAG population
+        // Process block request stream and return the final state for later DAG population.
+        // The stream yields `Arc<Mutex<ST<BlockHash>>>` aliases of the processor's state to
+        // avoid per-block deep clones; only the terminal snapshot is cloned once here.
         let block_request_future = async move {
-            // Process the stream to completion and get the last state
             let mut stream = Box::pin(block_request_stream);
             let mut last_st = None;
             while let Some(st) = stream.next().await {
                 last_st = Some(st);
             }
-            Ok::<Option<lfs_block_requester::ST<BlockHash>>, CasperError>(last_st)
+            last_st
+                .map(|arc| arc.lock().expect("LFS state mutex poisoned").clone())
+                .filter(|state| state.is_finished())
+                .ok_or_else(|| {
+                    CasperError::StreamError("LFS block download did not finish".to_string())
+                })
         };
 
         // **Scala equivalent**: `tupleSpaceLogStream = tupleSpaceStream ++ fs2.Stream.eval(Log[F].info(...)).drain`
@@ -1109,52 +1213,56 @@ impl<T: TransportLayer + Send + Sync + Clone> Initializing<T> {
         let tuple_space_future = async move {
             // Stream items are processed by the stream itself, we just consume them to completion
             let mut stream = Box::pin(tuple_space_stream);
-            while let Some(_) = stream.next().await {}
+            let mut finished = false;
+            while let Some(progress) = stream.next().await {
+                finished = progress.is_finished();
+            }
             if let Some(e) = tuple_space_err.lock().unwrap().take() {
                 return Err(e);
+            }
+            if !finished {
+                return Err(CasperError::StreamError(
+                    "LFS tuple-space finished without importing all state".to_string(),
+                ));
             }
             tracing::info!("Rholang state received and saved to store.");
             Ok::<(), CasperError>(())
         };
 
-        // **Scala equivalent**: `fs2.Stream(blockRequestAddDagStream, tupleSpaceLogStream).parJoinUnbounded.compile.drain`
-        // Run both futures to completion; avoid canceling one branch if the other errors first.
-        let (final_state_result, tuple_space_result) =
-            tokio::join!(block_request_future, tuple_space_future);
-        let final_state_result = final_state_result?;
-        tuple_space_result?;
+        let (st, ()) = tokio::try_join!(block_request_future, tuple_space_future)?;
+        let stored_anchor = self.block_store.get(&block.block_hash)?.ok_or_else(|| {
+            CasperError::StreamError(
+                "LFS block download did not store the approved anchor".to_string(),
+            )
+        })?;
+        self.block_dag_storage.insert(
+            &stored_anchor,
+            block_storage::rust::dag::block_dag_key_value_storage::InsertMode::Approved,
+        )?;
 
-        // Now populate DAG with the final state (equivalent to evalMap in Scala)
-        if let Some(st) = final_state_result {
-            let anchor_height = proto_util::block_number(&approved_block.candidate.block);
-            let restored_min = st
-                .height_map
-                .keys()
-                .next()
-                .copied()
-                .unwrap_or(anchor_height);
-            let restored_max = st
-                .height_map
-                .keys()
-                .next_back()
-                .copied()
-                .unwrap_or(anchor_height);
-            let genesis_skipped = st.skipped.values().any(|height| *height == 0);
-            self.populate_dag(st.coverage_bound(), st.height_map)
-                .await?;
-            // After the blocks are in, never before: the caches are keyed by
-            // hash, and a floor entry pointing at a block the DAG does not hold
-            // reads back as a missing block rather than as a floor.
-            self.seed_floor_caches(approved_block)?;
-            self.request_floor_cache(approved_block, restored_min, restored_max)
-                .await?;
-            establish_chain_identity(&self.block_dag_storage, &self.rp_conf_ask.chain_id)?;
-            require_cited_genesis_block(&self.block_dag_storage, genesis_skipped)?;
-        } else {
-            tracing::warn!(
-                "request_approved_state: block_request_stream returned no final state (None)"
-            );
-        }
+        let restored_min = st
+            .height_map
+            .keys()
+            .next()
+            .copied()
+            .unwrap_or(start_block_number);
+        let restored_max = st
+            .height_map
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(start_block_number);
+        let genesis_skipped = st.skipped.values().any(|height| *height == 0);
+        self.populate_dag(st.coverage_bound(), st.height_map)
+            .await?;
+        // After the blocks are in, never before: the caches are keyed by
+        // hash, and a floor entry pointing at a block the DAG does not hold
+        // reads back as a missing block rather than as a floor.
+        self.seed_floor_caches(approved_block)?;
+        self.request_floor_cache(approved_block, restored_min, restored_max)
+            .await?;
+        establish_chain_identity(&self.block_dag_storage, &self.rp_conf_ask.chain_id)?;
+        require_cited_genesis_block(&self.block_dag_storage, genesis_skipped)?;
 
         // Forward-horizon rspace history sync — ship rspace state for every
         // block from `min_state_block_number` up. That floor is the parent
@@ -1201,8 +1309,11 @@ impl<T: TransportLayer + Send + Sync + Clone> Initializing<T> {
                 // drive to completion, then check the final ST.is_finished()
                 // to detect incomplete sync.
                 use futures::StreamExt;
-                let horizon_requester =
-                    HorizonRequester::new(&self.transport_layer, &self.rp_conf_ask);
+                let horizon_requester = HorizonRequester::new(
+                    &self.transport_layer,
+                    &self.rp_conf_ask,
+                    &self.pruned_replies,
+                );
                 let rm_for_has_root = self.runtime_manager.clone();
                 let has_root: crate::rust::engine::lfs_horizon_requester::HasRootFn =
                     Arc::new(move |root| rm_for_has_root.has_root(root));
@@ -1963,6 +2074,9 @@ impl<T: TransportLayer + Send + Sync + Clone> Initializing<T> {
         )
         .await?;
 
+        self.approved_block_retry_cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+
         if let Some(started_at) = *self.init_started_at.lock().map_err(|_| {
             CasperError::RuntimeError("Failed to acquire init_started_at lock".to_string())
         })? {
@@ -2051,13 +2165,19 @@ impl<'a, T: TransportLayer> BlockRequesterWrapper<'a, T> {
 pub struct TupleSpaceRequester<'a, T: TransportLayer> {
     transport_layer: &'a T,
     rp_conf_ask: &'a RPConf,
+    pruned_replies: &'a broadcast::Sender<StoreItemsPrunedResponse>,
 }
 
 impl<'a, T: TransportLayer> TupleSpaceRequester<'a, T> {
-    pub fn new(transport_layer: &'a T, rp_conf_ask: &'a RPConf) -> Self {
+    pub fn new(
+        transport_layer: &'a T,
+        rp_conf_ask: &'a RPConf,
+        pruned_replies: &'a broadcast::Sender<StoreItemsPrunedResponse>,
+    ) -> Self {
         Self {
             transport_layer,
             rp_conf_ask,
+            pruned_replies,
         }
     }
 }
@@ -2065,6 +2185,10 @@ impl<'a, T: TransportLayer> TupleSpaceRequester<'a, T> {
 // Implement TupleSpaceRequesterOps trait for the wrapper struct
 #[async_trait]
 impl<T: TransportLayer + Send + Sync> TupleSpaceRequesterOps for TupleSpaceRequester<'_, T> {
+    fn subscribe_pruned_replies(&self) -> Option<broadcast::Receiver<StoreItemsPrunedResponse>> {
+        Some(self.pruned_replies.subscribe())
+    }
+
     async fn request_for_store_item(
         &self,
         path: &StatePartPath,
@@ -2093,13 +2217,19 @@ impl<T: TransportLayer + Send + Sync> TupleSpaceRequesterOps for TupleSpaceReque
 pub struct HorizonRequester<'a, T: TransportLayer> {
     transport_layer: &'a T,
     rp_conf_ask: &'a RPConf,
+    pruned_replies: &'a broadcast::Sender<StoreItemsPrunedResponse>,
 }
 
 impl<'a, T: TransportLayer> HorizonRequester<'a, T> {
-    pub fn new(transport_layer: &'a T, rp_conf_ask: &'a RPConf) -> Self {
+    pub fn new(
+        transport_layer: &'a T,
+        rp_conf_ask: &'a RPConf,
+        pruned_replies: &'a broadcast::Sender<StoreItemsPrunedResponse>,
+    ) -> Self {
         Self {
             transport_layer,
             rp_conf_ask,
+            pruned_replies,
         }
     }
 }
@@ -2108,6 +2238,10 @@ impl<'a, T: TransportLayer> HorizonRequester<'a, T> {
 impl<T: TransportLayer + Send + Sync>
     crate::rust::engine::lfs_horizon_requester::HorizonRequesterOps for HorizonRequester<'_, T>
 {
+    fn subscribe_pruned_replies(&self) -> Option<broadcast::Receiver<StoreItemsPrunedResponse>> {
+        Some(self.pruned_replies.subscribe())
+    }
+
     async fn request_for_horizon_chunk(
         &self,
         path: &StatePartPath,

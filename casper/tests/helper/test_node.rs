@@ -70,6 +70,8 @@ pub struct ShardOverrides {
     pub with_read_only_size: Option<usize>,
     pub deploy_lifespan: Option<i64>,
     pub finalization_rate: Option<i32>,
+    pub enable_history_pruning: bool,
+    pub mergeable_channels_gc_depth_buffer: Option<i32>,
     pub deploy_admission:
         Option<block_storage::rust::deploy::key_value_deploy_storage::DeployPoolLimits>,
     /// Each node keeps its own RSpace, seeded with the genesis state, so it
@@ -88,7 +90,7 @@ async fn seed_rspace(from_scope: &str, to_scope: &str) {
         resources::generate_scope_id(),
         to_scope.to_string(),
     );
-    for (db, _) in rnode_db_mapping(None) {
+    for (db, _) in rnode_db_mapping(None, None) {
         if !db.id().starts_with("rspace-") {
             continue;
         }
@@ -830,20 +832,20 @@ impl TestNode {
     pub async fn standalone_with_state_exporter(
         genesis: GenesisContext,
     ) -> Result<TestNode, CasperError> {
+        Self::standalone_with_state_exporter_and_overrides(genesis, ShardOverrides::default()).await
+    }
+
+    pub async fn standalone_with_state_exporter_and_overrides(
+        genesis: GenesisContext,
+        overrides: ShardOverrides,
+    ) -> Result<TestNode, CasperError> {
         crate::init_logger();
 
         let test_network = TestNetwork::empty();
         let sks_to_use: Vec<PrivateKey> = genesis.validator_sks().into_iter().take(1).collect();
 
-        let nodes = Self::network(
-            sks_to_use,
-            genesis,
-            None,
-            test_network,
-            ShardOverrides::default(),
-            false,
-        )
-        .await?;
+        let nodes =
+            Self::network(sks_to_use, genesis, None, test_network, overrides, false).await?;
 
         Ok(nodes.into_iter().next().unwrap())
     }
@@ -1107,7 +1109,10 @@ impl TestNode {
             deploy_heartbeat_wake_enabled: false, // Disabled to prevent deploy loss
             disable_validator_progress_check: false,
             enable_mergeable_channel_gc: false, // Keep mergeable data unless GC is explicitly enabled
-            mergeable_channels_gc_depth_buffer: 10,
+            enable_history_pruning: overrides.enable_history_pruning,
+            mergeable_channels_gc_depth_buffer: overrides
+                .mergeable_channels_gc_depth_buffer
+                .unwrap_or(10),
             ..CasperShardConf::new()
         };
 
@@ -1129,6 +1134,7 @@ impl TestNode {
             ),
             deploy_storage: deploy_storage.clone(),
             shard_conf,
+            effective_anchor: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)),
         };
         let casper_impl = MultiParentCasperImpl {
             observer: finalization.observer.clone(),
@@ -1137,6 +1143,7 @@ impl TestNode {
             event_publisher: event_publisher.clone(),
             runtime_manager: finalization.runtime_manager.clone(),
             estimator: estimator.clone(),
+            main_chain_tips: Default::default(),
             block_store: block_store.clone(),
             block_dag_storage: block_dag_storage.clone(),
             deploy_storage: deploy_storage.clone(),
@@ -1145,7 +1152,7 @@ impl TestNode {
             finalized_bond_cache,
             casper_shard_conf: finalization.shard_conf.clone(),
             approved_block: genesis.clone(),
-            effective_anchor: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            effective_anchor: finalization.effective_anchor.clone(),
             finalizer: casper::rust::engine::multi_parent_casper::Finalizer::start(finalization),
             heartbeat_signal_ref: casper::rust::heartbeat_signal::new_heartbeat_signal_ref(),
             deploys_in_scope_cache: std::sync::Arc::new(parking_lot::Mutex::new(None)),
@@ -1158,6 +1165,8 @@ impl TestNode {
                 ),
             ),
             committee_exit_proofs: std::sync::Arc::new(dashmap::DashMap::new()),
+            pending_deploys_view: std::sync::Arc::new(parking_lot::Mutex::new(None)),
+            pending_deploys_refresh: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         };
 
         let casper = Arc::new(casper_impl);
