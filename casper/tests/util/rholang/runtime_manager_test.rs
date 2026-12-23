@@ -797,7 +797,7 @@ where
     F: Fn(&S::Result) -> bool,
     <S as SystemDeployTrait>::Result: PartialEq,
 {
-    let runtime = runtime_manager.spawn_runtime().await.unwrap();
+    let runtime = runtime_manager.spawn_runtime(start_state).await.unwrap();
     {
         runtime
             .set_block_data(BlockData {
@@ -823,7 +823,10 @@ where
         } => {
             result_assertion(&play_result);
 
-            let replay_runtime = runtime_manager.spawn_replay_runtime().await.unwrap();
+            let replay_runtime = runtime_manager
+                .spawn_replay_runtime(start_state, false)
+                .await
+                .unwrap();
             {
                 replay_runtime
                     .set_block_data(BlockData {
@@ -1343,7 +1346,10 @@ async fn compute_state_should_charge_for_parsing_and_execution() {
             )
             .unwrap();
 
-            let runtime = runtime_manager.spawn_runtime().await.unwrap();
+            let runtime = runtime_manager
+                .spawn_runtime(&genesis_block.body.state.post_state_hash)
+                .await
+                .unwrap();
             runtime.cost.set(inital_phlo.clone());
             let term = Compiler::source_to_adt(&deploy.data.term).unwrap();
             let _ = runtime.inj(term, Env::new(), rand).await;
@@ -3133,13 +3139,15 @@ async fn concurrent_registry_inserts_should_not_conflict() {
             history_repo.clone(),
             &genesis_hash_b256,
             std::collections::BTreeMap::new(),
-        );
+        )
+        .expect("genesis state is held by this test; get_history_reader must succeed");
         let eli_b = create_event_log_index(
             &checkpoint_b.deploys[0].deploy_log,
             history_repo.clone(),
             &genesis_hash_b256,
             std::collections::BTreeMap::new(),
-        );
+        )
+        .expect("genesis state is held by this test; get_history_reader must succeed");
 
         let reason = conflict_reason(&eli_a, &eli_b);
         let conflict_channels = conflicts(&eli_a, &eli_b);
@@ -3442,13 +3450,8 @@ in {
                 .to_string();
 
             // Checkpoint via a fresh runtime so exploratory deploy can see the state
-            let runtime = runtime_manager.spawn_runtime().await.unwrap();
+            let runtime = runtime_manager.spawn_runtime(&genesis_state).await.unwrap();
             let mut runtime_ops = RuntimeOps::new(runtime);
-            runtime_ops
-                .runtime
-                .reset(&Blake2b256Hash::from_bytes_prost(&genesis_state))
-                .await
-                .expect("reset");
             let eval_result = runtime_ops.evaluate(&deploy).await.expect("evaluate");
             assert!(
                 eval_result.errors.is_empty(),
@@ -4432,7 +4435,7 @@ async fn strict_exploratory_query_propagates_execution_failure() {
             let failing_par =
                 Compiler::source_to_adt(failing_source).expect("compile failing term");
 
-            let runtime = runtime_manager.spawn_runtime().await.unwrap();
+            let runtime = runtime_manager.spawn_runtime(&post_state).await.unwrap();
             let mut ops = RuntimeOps::new(runtime);
 
             // Lenient path (display/API callers): degrades to an empty result.
@@ -4890,7 +4893,7 @@ async fn missing_system_deploy_reply_returns_error_and_runtime_can_run_again() {
     with_runtime_manager(|manager, genesis, genesis_block| async move {
         let sender = genesis.validator_pks()[0].clone();
         let state = &genesis_block.body.state.post_state_hash;
-        let runtime = manager.spawn_runtime().await.unwrap();
+        let runtime = manager.spawn_runtime(state).await.unwrap();
         runtime
             .set_block_data(BlockData {
                 time_stamp: 0,
@@ -4926,11 +4929,8 @@ async fn missing_system_deploy_reply_returns_error_and_runtime_can_run_again() {
 #[tokio::test]
 async fn missing_system_deploy_reply_still_returns_error_during_replay() {
     with_runtime_manager(|manager, genesis, genesis_block| async move {
-        let mut runtime = manager.spawn_replay_runtime().await.unwrap();
-        runtime
-            .reset(&Blake2b256Hash::from_bytes_prost(
-                &genesis_block.body.state.post_state_hash,
-            ))
+        let runtime = manager
+            .spawn_replay_runtime(&genesis_block.body.state.post_state_hash, false)
             .await
             .unwrap();
         let mut ops = ReplayRuntimeOps::new_from_runtime(runtime);
@@ -4959,9 +4959,7 @@ async fn replay_system_deploy_without_reply_reports_leftover_replay_data() {
     with_runtime_manager(
         |runtime_manager, genesis_context, genesis_block| async move {
             let genesis_state = genesis_block.body.state.post_state_hash;
-            let root = Blake2b256Hash::from_bytes_prost(&genesis_state);
-            let mut play = runtime_manager.spawn_runtime().await.unwrap();
-            play.reset(&root).await.unwrap();
+            let mut play = runtime_manager.spawn_runtime(&genesis_state).await.unwrap();
             let played = play
                 .evaluate(
                     "new c in { c!(1) | for (_ <- c) { Nil } }",
@@ -4974,9 +4972,12 @@ async fn replay_system_deploy_without_reply_reports_leftover_replay_data() {
             assert!(played.errors.is_empty(), "{:?}", played.errors);
             let log = play.take_event_log().await;
 
-            let mut runtime = runtime_manager.spawn_replay_runtime().await.unwrap();
-            runtime.reset(&root).await.unwrap();
-            let mut replay = ReplayRuntimeOps::new_from_runtime(runtime);
+            let mut replay = ReplayRuntimeOps::new_from_runtime(
+                runtime_manager
+                    .spawn_replay_runtime(&genesis_state, false)
+                    .await
+                    .unwrap(),
+            );
             replay.runtime_ops.runtime.rig(log).await.unwrap();
             let mut no_reply = NoReply(CloseBlockDeploy {
                 initial_rand: system_deploy_util::generate_close_deploy_random_seed_from_pk(

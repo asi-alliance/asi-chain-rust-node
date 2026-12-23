@@ -197,6 +197,7 @@ impl ConfigMapper<Options> for NodeConf {
                 run.max_number_of_parents,
             );
             Self::try_override_value(&mut self.casper.max_parent_depth, run.max_parent_depth);
+            Self::try_override_value(&mut self.casper.deploy_lifespan, run.deploy_lifespan);
             Self::try_override_value(
                 &mut self.casper.synchrony_constraint_threshold,
                 run.synchrony_constraint_threshold,
@@ -349,6 +350,10 @@ impl ConfigMapper<Options> for NodeConf {
             } else if run.enable_block_store_gc {
                 self.casper.enable_block_store_gc = true;
             }
+            Self::try_override_value(
+                &mut self.casper.mergeable_channels_gc_interval,
+                run.mergeable_channels_gc_interval,
+            );
 
             // Heartbeat configuration overrides
             // Keep backward compatibility with --heartbeat-disabled while preserving
@@ -505,8 +510,10 @@ mod tests {
         "--finalization-rate=111111",
         "--max-number-of-parents=111111",
         "--max-parent-depth=111111",
+        "--deploy-lifespan=111111",
         "--fork-choice-stale-threshold=111111seconds",
         "--fork-choice-check-if-stale-interval=111111seconds",
+        "--mergeable-channels-gc-interval=111111seconds",
         "--synchrony-constraint-threshold=111111",
         "--height-constraint-threshold=111111",
         "--max-user-deploys-per-block=777777",
@@ -694,6 +701,7 @@ mod tests {
                 finalization_rate: Some(111111),
                 max_number_of_parents: Some(111111),
                 max_parent_depth: Some(111111),
+                deploy_lifespan: Some(111111),
                 fork_choice_stale_threshold: Some(Duration::from_secs(111111)),
                 fork_choice_check_if_stale_interval: Some(Duration::from_secs(111111)),
                 synchrony_constraint_threshold: Some(111111.0),
@@ -732,6 +740,7 @@ mod tests {
                 disable_mergeable_channel_gc: false,
                 enable_block_store_gc: false,
                 disable_block_store_gc: false,
+                mergeable_channels_gc_interval: Some(Duration::from_secs(111111)),
                 heartbeat_enabled: true,
                 heartbeat_disabled: true,
                 heartbeat_check_interval: Some(Duration::from_secs(111111)),
@@ -890,6 +899,7 @@ mod tests {
                 enable_history_pruning: false,
                 enable_cold_gc_bookkeeping: false,
                 enable_cold_gc_sweep: false,
+                enable_strict_missing_leaf: false,
                 synchrony_recovery_stall_window: Duration::from_secs(60),
                 synchrony_recovery_cooldown: Duration::from_secs(20),
                 synchrony_recovery_max_bypasses: 2,
@@ -1081,12 +1091,17 @@ mod tests {
         assert_eq!(default_config.casper.finalization_rate, 111111);
         assert_eq!(default_config.casper.max_number_of_parents, 111111);
         assert_eq!(default_config.casper.max_parent_depth, 111111);
+        assert_eq!(default_config.casper.deploy_lifespan, 111111);
         assert_eq!(
             default_config.casper.fork_choice_stale_threshold,
             Duration::from_secs(111111)
         );
         assert_eq!(
             default_config.casper.fork_choice_check_if_stale_interval,
+            Duration::from_secs(111111)
+        );
+        assert_eq!(
+            default_config.casper.mergeable_channels_gc_interval,
             Duration::from_secs(111111)
         );
         assert_eq!(

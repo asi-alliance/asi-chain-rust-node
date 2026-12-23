@@ -12,6 +12,7 @@ use rspace_plus_plus::rspace::history::cold_store_codec::ColdStoreCodec;
 use rspace_plus_plus::rspace::history::history_repository::{
     HistoryRepository, HistoryRepositoryInstances,
 };
+use rspace_plus_plus::rspace::history::instances::radix_history::RadixHistory;
 use rspace_plus_plus::rspace::hot_store_action::{
     HotStoreAction, InsertAction, InsertContinuations, InsertData, InsertJoins,
 };
@@ -136,6 +137,7 @@ fn cold_gc_factory_preserves_compression_and_installs_decoder_after_reopen() {
             stores.roots,
             stores.cold,
             gc.clone(),
+            false,
         )
         .unwrap();
         let next = repo.checkpoint(actions());
@@ -164,6 +166,7 @@ fn cold_gc_factory_preserves_compression_and_installs_decoder_after_reopen() {
         stores.roots,
         stores.cold.clone(),
         gc,
+        false,
     )
     .unwrap();
     let repo = repo.reset(&root).unwrap();
@@ -204,6 +207,7 @@ fn cold_gc_sweep_guard_blocks_checkpoint_leaf_publication() {
             stores.roots,
             stores.cold,
             gc,
+            false,
         )
         .unwrap();
         let sweep = guard.enter_sweep();
@@ -417,7 +421,7 @@ fn lmdb_restart_and_aborted_transaction_preserve_mixed_rows_and_retained_roots()
     {
         let stores = lmdb_stores(dir.path());
         let repo = repository(stores.clone(), false);
-        assert_eq!(repo.root(), root);
+        assert_eq!(repo.root(), empty_root);
         let repo = repo.reset(&root).unwrap();
         assert_eq!(repo.root(), root);
         assert_readable(repo.as_ref());
@@ -516,6 +520,10 @@ fn legacy_checkpoint_and_import_keys_survive_compressed_writes_and_reopen() {
         let stores = lmdb_stores(dir.path());
         let next = repository(stores.clone(), false).checkpoint(actions());
         old_root = next.root();
+        stores
+            .roots
+            .put_one(b"current-root".to_vec(), old_root.bytes())
+            .unwrap();
         let rows = stores.cold.to_map().unwrap();
         assert_eq!(rows.len(), 3);
         assert!(rows.keys().all(|key| key.len() == 40));
@@ -542,6 +550,8 @@ fn legacy_checkpoint_and_import_keys_survive_compressed_writes_and_reopen() {
     {
         let stores = lmdb_stores(dir.path());
         let repo = repository(stores.clone(), true);
+        assert_eq!(repo.root(), RadixHistory::empty_root_node_hash());
+        let repo = repo.reset(&old_root).unwrap();
         assert_eq!(repo.root(), old_root);
         assert_readable(repo.as_ref());
         assert_eq!(stores.cold.to_map().unwrap(), previous);
@@ -585,9 +595,10 @@ fn legacy_checkpoint_and_import_keys_survive_compressed_writes_and_reopen() {
     }
     for enabled in [false, true] {
         let repo = repository(lmdb_stores(dir.path()), enabled);
-        assert_eq!(repo.root(), new_root);
+        assert_eq!(repo.root(), RadixHistory::empty_root_node_hash());
         assert_readable(repo.reset(&old_root).unwrap().as_ref());
         let next = repo.reset(&new_root).unwrap();
+        assert_eq!(next.root(), new_root);
         let reader = next.get_history_reader(&new_root).unwrap();
         assert_eq!(reader.base().get_continuations(&channels())[0].continuation, body.repeat(1024));
     }

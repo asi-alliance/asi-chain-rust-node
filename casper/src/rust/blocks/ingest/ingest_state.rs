@@ -11,7 +11,9 @@ use super::dependency_tracker::{
     BodyAt, Departure, DependencyTracker, FailureVerdict, HeldMeta, VictimClass, Work,
     MAX_DISK_ENTRIES, MAX_VALIDATION_FAILURES,
 };
-use super::fetch_scheduler::{FetchAction, FetchScheduler, NeedFacts, NeedOrigin};
+use super::fetch_scheduler::{
+    FetchAction, FetchScheduler, NeedFacts, NeedOrigin, MAX_UNCITED_NEEDS,
+};
 use super::ingest_view::IngestView;
 use super::peer_reputation::{PeerReputation, Strike, StrikeOutcome};
 use super::LOG_TARGET;
@@ -19,7 +21,8 @@ use super::LOG_TARGET;
 // dashboard reads.
 use crate::rust::metrics_constants::{
     BLOCK_DOWNLOAD_END_TO_END_TIME_METRIC, BLOCK_INGEST_BELOW_HORIZON_METRIC,
-    BLOCK_INGEST_DROPPED_METRIC, BLOCK_INGEST_EVICTIONS_METRIC, BLOCK_INGEST_METRICS_SOURCE,
+    BLOCK_INGEST_DROPPED_METRIC, BLOCK_INGEST_EVICTIONS_METRIC,
+    BLOCK_INGEST_LOCAL_BODY_MISSING_METRIC, BLOCK_INGEST_METRICS_SOURCE,
     BLOCK_INGEST_PRUNED_RESPONSES_METRIC, BLOCK_RETRIEVER_METRICS_SOURCE,
 };
 
@@ -113,6 +116,13 @@ pub enum WorkOutcome {
         invalid_sender: bool,
     },
     AwaitingBlock(BlockHash),
+    /// Validation named a dependency the local DAG retains metadata for but
+    /// whose body this node does not hold (locally pruned, or never fetched
+    /// after an LFS restore). Retrying validation re-reads the same absent
+    /// body and loops until quarantine (#1176), so this outcome is routed to
+    /// the same cascade-evict path a peer-reported `BlockPrunedResponse`
+    /// takes.
+    AwaitingPrunedBody(BlockHash),
     AwaitingState(Blake2b256Hash),
     /// A settled-history admission declined the block.
     NotSettledHistory,
@@ -156,14 +166,16 @@ pub enum IngestInput {
     /// A peer answered a `BlockRequest` with `BlockPrunedResponse`: the
     /// block body has been retention-swept past the peer's horizon. The
     /// need is dropped so the retry ladder stops burning network, and the
-    /// peer's `prune_floor` is recorded on the ingest view so the operator
-    /// (or a future launch) can take the last-finalized-state path (#1059).
+    /// peer's `prune_floor` is recorded on the ingest view for the engine to
+    /// judge (#1059).
     BlockPruned {
         hash: BlockHash,
         block_height: i64,
         prune_floor: i64,
         peer: PeerNode,
     },
+    /// The recorded floor does not put this node below the horizon.
+    HorizonRefuted,
     Need {
         hash: BlockHash,
     },
@@ -234,6 +246,12 @@ pub trait StoreReads {
     /// The pending area holds a body for `hash`.
     fn holds_pending(&self, hash: &BlockHash) -> bool;
 
+    /// The DAG metadata's height for `hash`, if the node retains it. Used by
+    /// the `AwaitingPrunedBody` handler to record a local below-horizon floor
+    /// (#1176). Defaulted to `None` so test mocks that do not care about this
+    /// signal need not override.
+    fn block_height(&self, _hash: &BlockHash) -> Option<i64> { None }
+
     /// The validators with stake in `hash`, or `None` if the DAG does not
     /// hold it.
     fn bonded_in(&self, hash: &BlockHash) -> Option<HashSet<Validator>>;
@@ -271,6 +289,10 @@ pub struct IngestState {
     max_parents: Option<usize>,
     /// Needed blocks the pending area keeps room for.
     reserved: HashSet<BlockHash>,
+    /// Blocks dropped because a block they depend on was reported pruned,
+    /// held back until the bootstrap judges the report: casper attaching
+    /// again after a state sync, or a refuted report, releases them.
+    unobtainable: HashSet<BlockHash>,
     tracker: DependencyTracker,
     scheduler: FetchScheduler,
     reputation: PeerReputation,
@@ -283,6 +305,7 @@ impl IngestState {
             anchor_height: None,
             max_parents: None,
             reserved: HashSet::new(),
+            unobtainable: HashSet::new(),
             tracker: DependencyTracker::new(view.clone()),
             scheduler: FetchScheduler::new(view.clone()),
             reputation: PeerReputation::new(view.clone()),
@@ -337,10 +360,21 @@ impl IngestState {
     ) -> Vec<Effect> {
         let mut effects = Vec::new();
         match input {
-            IngestInput::Attached { anchor_height } => self.anchor_height = Some(anchor_height),
+            IngestInput::Attached { anchor_height } => {
+                self.anchor_height = Some(anchor_height);
+                self.unobtainable.clear();
+                self.view.clear_below_horizon();
+            }
+            IngestInput::HorizonRefuted => {
+                self.unobtainable.clear();
+                self.view.clear_below_horizon();
+            }
             IngestInput::Received(meta) => self.received(meta, now_ms, stores, &mut effects),
             IngestInput::Announced { hash, peer } => {
-                if !stores.in_dag(&hash) && !self.tracker.contains(&hash) {
+                if !stores.in_dag(&hash)
+                    && !self.tracker.contains(&hash)
+                    && !self.unobtainable.contains(&hash)
+                {
                     self.scheduler.announce(&hash, &peer, now_ms);
                 }
             }
@@ -353,7 +387,7 @@ impl IngestState {
             IngestInput::Need { hash } => {
                 if self.tracker.contains(&hash) {
                     self.vouch_for_held(&hash);
-                } else if !stores.in_dag(&hash) {
+                } else if !stores.in_dag(&hash) && !self.unobtainable.contains(&hash) {
                     let facts = NeedFacts {
                         vouched: true,
                         ..NeedFacts::default()
@@ -435,6 +469,18 @@ impl IngestState {
                 target: LOG_TARGET,
                 block = %short(&hash),
                 "Block is already in the DAG; copy dropped"
+            );
+            if meta.body == BodyAt::Pending {
+                effects.push(Effect::DiscardPending(hash.clone()));
+            }
+            self.scheduler.remove_block(&hash);
+            return;
+        }
+        if self.unobtainable.contains(&hash) {
+            tracing::debug!(
+                target: LOG_TARGET,
+                block = %short(&hash),
+                "Block depends on a block this node cannot obtain; copy dropped"
             );
             if meta.body == BodyAt::Pending {
                 effects.push(Effect::DiscardPending(hash.clone()));
@@ -760,6 +806,13 @@ impl IngestState {
                     self.cite(std::slice::from_ref(&missing), &facts, now_ms);
                 }
             }
+            WorkOutcome::AwaitingPrunedBody(missing) => {
+                // Register the citation so the cascade drops this candidate
+                // alongside any peer-sibling the walk already pointed at the
+                // same hash.
+                self.tracker.wait_on_block(hash, &missing);
+                self.local_body_pruned(&missing, stores, effects);
+            }
             WorkOutcome::AwaitingState(root) => {
                 tracing::debug!(
                     target: LOG_TARGET,
@@ -887,6 +940,16 @@ impl IngestState {
         effects: &mut Vec<Effect>,
     ) {
         let departure = self.tracker.drop_with_dependents(hash);
+        if reason == DropReason::BelowPruneHorizon {
+            for unobtainable in
+                std::iter::once(hash).chain(departure.removed.iter().map(|meta| &meta.hash))
+            {
+                if self.unobtainable.len() >= MAX_UNCITED_NEEDS {
+                    break;
+                }
+                self.unobtainable.insert(unobtainable.clone());
+            }
+        }
         let dropped = departure.removed.len();
         metrics::counter!(
             BLOCK_INGEST_DROPPED_METRIC,
@@ -1166,11 +1229,10 @@ impl IngestState {
     /// the body has been retention-swept past the peer's horizon. The need
     /// is dropped so the retry ladder (see `fetch_scheduler`) stops burning
     /// network on a block no peer retains. The peer's prune floor is
-    /// recorded on the shared view so a launch probe or operator restart
-    /// can take the last-finalized-state path (#1059). Held blocks whose
+    /// recorded on the shared view for the engine to judge. Held blocks whose
     /// dependency walk reaches the pruned hash are dropped together with
-    /// their dependents: they can never advance while the observer waits
-    /// for its restart-into-LFS, and keeping them in the pending area
+    /// their dependents and held back until the report is judged; keeping
+    /// them in the pending area
     /// produces the AreaFull drops observed in the soak evidence.
     fn block_pruned(
         &mut self,
@@ -1200,10 +1262,8 @@ impl IngestState {
                 prune_floor,
                 peer = %peer,
                 "Peer reports needed block is below its prune horizon. \
-                 This node has fallen past peers' block-store GC horizon and cannot \
-                 catch up by re-requesting blocks (every peer has deleted the bodies). \
-                 Restart this node; the launch-time horizon probe will route to the \
-                 last-finalized-state path (#1059)."
+                 This node syncs the finalized state again if the bootstrap confirms \
+                 it has fallen past the horizon."
             );
         } else {
             tracing::debug!(
@@ -1222,6 +1282,80 @@ impl IngestState {
         // fills and refuses incoming tips (1825/10min AreaFull drops in
         // the soak #1059 evidence).
         self.drop_with_dependents(&hash, DropReason::BelowPruneHorizon, effects);
+    }
+
+    /// Validation named a dependency whose DAG metadata this node retains but
+    /// whose body it does not hold — locally pruned past the candidate's
+    /// deploy-scan scope, or never fetched after an LFS restore. Retrying
+    /// validation re-reads the same absent body: before #1176 that produced
+    /// the quarantine loop (`stale_snapshot` → `MAX_VALIDATION_FAILURES` →
+    /// 120 s cool-down → repeat), with no network request going out because
+    /// `is_satisfied` reports the metadata-present hash as held.
+    ///
+    /// The recovery mirrors `block_pruned`: record a local below-horizon
+    /// floor for the engine to judge, drop any
+    /// outstanding need, and cascade-evict the held
+    /// candidates whose walk reaches this hash. A distinct metric keeps the
+    /// local discovery distinguishable from a peer-reported response.
+    fn local_body_pruned(
+        &mut self,
+        missing: &BlockHash,
+        stores: &dyn StoreReads,
+        effects: &mut Vec<Effect>,
+    ) {
+        metrics::counter!(
+            BLOCK_INGEST_LOCAL_BODY_MISSING_METRIC,
+            "source" => BLOCK_INGEST_METRICS_SOURCE
+        )
+        .increment(1);
+        let block_height = stores.block_height(missing);
+        // The local prune floor is strictly above the highest pruned body
+        // we have seen. An unknown height leaves the view untouched; the
+        // cascade still runs so the pending area does not accumulate.
+        if let Some(height) = block_height {
+            let prune_floor = height.saturating_add(1);
+            let was_below = self.view.below_horizon_floor().is_some();
+            self.view.record_below_horizon(prune_floor);
+            if !was_below {
+                metrics::counter!(
+                    BLOCK_INGEST_BELOW_HORIZON_METRIC,
+                    "source" => BLOCK_INGEST_METRICS_SOURCE
+                )
+                .increment(1);
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    block = %short(missing),
+                    block_height = height,
+                    prune_floor,
+                    "Validation named a dependency whose DAG metadata this node \
+                     retains but whose body this node does not hold (locally \
+                     pruned past the candidate's deploy-scan scope, or never \
+                     fetched after an LFS restore). This node has fallen past \
+                     its own block-store GC horizon for the candidate's scope \
+                     and cannot catch up by re-running validation; it syncs the \
+                     finalized state again if the bootstrap confirms it has \
+                     fallen past the horizon."
+                );
+            } else {
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    block = %short(missing),
+                    block_height = height,
+                    prune_floor,
+                    "additional local-body-missing observation while below-horizon flag already set"
+                );
+            }
+        } else {
+            tracing::warn!(
+                target: LOG_TARGET,
+                block = %short(missing),
+                "Validation named a dependency whose body this node does not hold \
+                 and whose DAG metadata does not report a height; cascade-evicting \
+                 dependents without updating the local below-horizon floor."
+            );
+        }
+        self.scheduler.remove_block(missing);
+        self.drop_with_dependents(missing, DropReason::BelowPruneHorizon, effects);
     }
 }
 
