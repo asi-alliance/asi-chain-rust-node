@@ -6,6 +6,30 @@
 
 Main binary. Manages node lifecycle, configuration, gRPC/HTTP servers, CLI, and diagnostics.
 
+## Cold store pruning
+
+The [GC loop](../../node/src/rust/runtime/setup.rs) runs after the mergeable
+channel sweep. It requires `casper.enable-mergeable-channel-gc = true`.
+The [defaults](../../node/src/main/resources/defaults.conf) leave history
+pruning and cold deletion off.
+
+| `casper.enable-history-pruning` | `casper.enable-cold-gc-sweep` | Effect |
+| --- | --- | --- |
+| false | either | No history or cold sweep |
+| true | false | Prune history and count unreachable cold rows |
+| true | true | Prune history and delete unreachable cold rows in the same pass |
+
+Remove `casper.enable-cold-gc-bookkeeping` from existing configurations.
+The collector no longer maintains or consults the old reference counts.
+An existing true sweep flag can now delete rows on the first pass. Start
+with the sweep flag set to false. Check `rspace_history_gc.missing_nodes`,
+`rspace_cold_gc.unreferenced` and `rspace_cold_gc_sweep_deleted` before
+allowing deletion. Keep history pruning off on archives.
+
+The [mixed-key collector](../claims/cold-gc-mixed-keys.md) requires no key
+migration. Keep a consistent backup. Disabling deletion cannot restore
+deleted data. An older collector must not rely on stale reference counts.
+
 ## Boot Sequence
 
 ```
