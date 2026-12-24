@@ -72,6 +72,11 @@ pub enum DeployError {
         required: u64,
         limit: u64,
     },
+    /// The deploy LMDB environment is at its configured map size and cannot
+    /// accept more writes. Returned when admission had headroom in the
+    /// configured pool limits but the underlying store already reached its
+    /// map ceiling (see issue #1256). Treated as a retryable 503 by the API.
+    PoolStorageFull,
     AdmissionBusy,
 }
 
@@ -123,12 +128,21 @@ impl Display for DeployError {
                 "deploy_pool_busy: {} would require {}, above the configured limit {}. Retry later or submit to another validator.",
                 resource, required, limit
             ),
+            DeployError::PoolStorageFull => write!(
+                f,
+                "deploy_pool_busy: deploy storage reached its LMDB map size (MDB_MAP_FULL). Retry later or submit to another validator."
+            ),
             DeployError::AdmissionBusy => write!(
                 f,
                 "deploy_admission_busy: admission state changed during retries. Deploy was not accepted. Retry later."
             ),
         }
     }
+}
+
+pub struct IncomingValidation {
+    pub dag: KeyValueDagRepresentation,
+    pub verdict: Result<crate::rust::ValidBlockProcessing, CasperError>,
 }
 
 #[async_trait]
@@ -141,6 +155,13 @@ pub trait Casper {
     async fn request_block_from_peers(&self, _hash: BlockHash) -> Result<(), CasperError> { Ok(()) }
 
     fn dag_contains(&self, hash: &BlockHash) -> Result<bool, CasperError>;
+
+    /// Whether this node once recorded the state at `root`, held or since
+    /// pruned.
+    fn state_root_recorded(
+        &self,
+        root: &rspace_plus_plus::rspace::hashing::blake2b256_hash::Blake2b256Hash,
+    ) -> Result<bool, CasperError>;
 
     fn get_approved_block(&self) -> Result<&BlockMessage, CasperError>;
 
@@ -178,11 +199,7 @@ pub trait Casper {
 
     fn get_version(&self) -> i64;
 
-    async fn validate(
-        &self,
-        block: &BlockMessage,
-        snapshot: &mut CasperSnapshot,
-    ) -> Result<Either<BlockError, ValidBlock>, CasperError>;
+    async fn validate(&self, block: &BlockMessage) -> Result<IncomingValidation, CasperError>;
 
     /// Validate a self-created block, skipping the expensive checkpoint replay and bonds_cache
     /// steps since both were already computed during `block_creator::create`.
@@ -291,7 +308,7 @@ pub trait MultiParentCasper: Casper + Send + Sync {
 /// The post-state a starting node reads its on-chain configuration from: its
 /// last finalized block's. History pruning always retains that state, while
 /// the stored approved block's state may already be swept.
-fn consensus_state_hash(
+pub(crate) fn consensus_state_hash(
     block_dag_storage: &BlockDagKeyValueStorage,
     block_store: &KeyValueBlockStore,
 ) -> Result<models::rust::block::state_hash::StateHash, CasperError> {
@@ -311,6 +328,42 @@ fn consensus_state_hash(
         ))
     })?;
     Ok(lfb.body.state.post_state_hash)
+}
+
+/// Replace the consensus parameters in `casper_shard_conf` with the ones the
+/// PoS contract holds in `consensus_state`.
+pub(crate) async fn adopt_on_chain_consensus_parameters(
+    runtime_manager: &RuntimeManager,
+    consensus_state: &models::rust::block::state_hash::StateHash,
+    casper_shard_conf: &mut CasperShardConf,
+) -> Result<(), CasperError> {
+    let onchain = crate::rust::util::token_metadata_check::read_on_chain_consensus_parameters(
+        runtime_manager,
+        consensus_state,
+    )
+    .await?;
+    let local = crate::rust::rholang::runtime::ConsensusParameters {
+        max_parent_depth: casper_shard_conf.max_parent_depth,
+        deploy_lifespan: casper_shard_conf.deploy_lifespan,
+        min_phlo_price: casper_shard_conf.min_phlo_price.clone(),
+        epoch_length: casper_shard_conf.epoch_length,
+        quarantine_length: casper_shard_conf.quarantine_length,
+        max_phlo_limit: casper_shard_conf.max_phlo_limit,
+    };
+    if onchain != local {
+        tracing::info!(
+            ?onchain,
+            ?local,
+            "Adopting on-chain consensus parameters over local configuration"
+        );
+    }
+    casper_shard_conf.max_parent_depth = onchain.max_parent_depth;
+    casper_shard_conf.deploy_lifespan = onchain.deploy_lifespan;
+    casper_shard_conf.min_phlo_price = onchain.min_phlo_price;
+    casper_shard_conf.epoch_length = onchain.epoch_length;
+    casper_shard_conf.quarantine_length = onchain.quarantine_length;
+    casper_shard_conf.max_phlo_limit = onchain.max_phlo_limit;
+    Ok(())
 }
 
 pub async fn hash_set_casper(
@@ -372,32 +425,8 @@ pub async fn hash_set_casper(
     // assignment is unconditional — `reconcile(local, onchain) = onchain` —
     // and absent/out-of-range fails the node (see
     // `read_on_chain_consensus_parameters`).
-    let onchain = crate::rust::util::token_metadata_check::read_on_chain_consensus_parameters(
-        &runtime_manager,
-        &consensus_state,
-    )
-    .await?;
-    let local = crate::rust::rholang::runtime::ConsensusParameters {
-        max_parent_depth: casper_shard_conf.max_parent_depth,
-        deploy_lifespan: casper_shard_conf.deploy_lifespan,
-        min_phlo_price: casper_shard_conf.min_phlo_price.clone(),
-        epoch_length: casper_shard_conf.epoch_length,
-        quarantine_length: casper_shard_conf.quarantine_length,
-        max_phlo_limit: casper_shard_conf.max_phlo_limit,
-    };
-    if onchain != local {
-        tracing::info!(
-            ?onchain,
-            ?local,
-            "Adopting on-chain consensus parameters over local configuration"
-        );
-    }
-    casper_shard_conf.max_parent_depth = onchain.max_parent_depth;
-    casper_shard_conf.deploy_lifespan = onchain.deploy_lifespan;
-    casper_shard_conf.min_phlo_price = onchain.min_phlo_price;
-    casper_shard_conf.epoch_length = onchain.epoch_length;
-    casper_shard_conf.quarantine_length = onchain.quarantine_length;
-    casper_shard_conf.max_phlo_limit = onchain.max_phlo_limit;
+    adopt_on_chain_consensus_parameters(&runtime_manager, &consensus_state, &mut casper_shard_conf)
+        .await?;
 
     crate::rust::util::token_metadata_check::verify_token_metadata_matches_config(
         &runtime_manager,
@@ -487,6 +516,7 @@ pub async fn hash_set_casper(
         ),
         deploy_storage: Arc::new(deploy_storage),
         shard_conf: casper_shard_conf,
+        effective_anchor: effective_anchor.clone(),
     };
     Ok(MultiParentCasperImpl {
         observer: finalization.observer.clone(),
@@ -495,6 +525,7 @@ pub async fn hash_set_casper(
         event_publisher: finalization.event_publisher.clone(),
         runtime_manager: finalization.runtime_manager.clone(),
         estimator,
+        main_chain_tips: Default::default(),
         block_store: finalization.block_store.clone(),
         block_dag_storage: finalization.block_dag_storage.clone(),
         deploy_storage: finalization.deploy_storage.clone(),
@@ -512,13 +543,14 @@ pub async fn hash_set_casper(
             MultiParentCasperImpl::MAX_JUDGED_TWINS,
         )),
         committee_exit_proofs: Arc::new(dashmap::DashMap::new()),
+        pending_deploys_view: Arc::new(parking_lot::Mutex::new(None)),
+        pending_deploys_refresh: Arc::new(tokio::sync::Mutex::new(())),
     })
 }
 
 /**
  * Casper snapshot is a state that is changing in discrete manner with each new block added.
- * This class represents full information about the state. It is required for creating new blocks
- * as well as for validating blocks.
+ * It captures the state used to create a local block.
  */
 #[derive(Clone)]
 pub struct CasperSnapshot {
@@ -553,6 +585,23 @@ pub struct CasperSnapshot {
     /// The genesis block hash: the chain every block of this node's shard
     /// names in its header.
     pub chain_id: BlockHash,
+}
+
+pub trait BlockValidationContext: Send + Sync {
+    fn dag(&self) -> &KeyValueDagRepresentation;
+    fn chain_id(&self) -> &BlockHash;
+    fn last_finalized_block(&self) -> &BlockHash;
+    fn shard_conf(&self) -> &CasperShardConf;
+}
+
+impl BlockValidationContext for CasperSnapshot {
+    fn dag(&self) -> &KeyValueDagRepresentation { &self.dag }
+
+    fn chain_id(&self) -> &BlockHash { &self.chain_id }
+
+    fn last_finalized_block(&self) -> &BlockHash { &self.last_finalized_block }
+
+    fn shard_conf(&self) -> &CasperShardConf { &self.on_chain_state.shard_conf }
 }
 
 impl CasperSnapshot {
@@ -934,6 +983,13 @@ pub mod test_helpers {
 
         fn dag_contains(&self, _hash: &BlockHash) -> Result<bool, CasperError> { Ok(false) }
 
+        fn state_root_recorded(
+            &self,
+            _root: &rspace_plus_plus::rspace::hashing::blake2b256_hash::Blake2b256Hash,
+        ) -> Result<bool, CasperError> {
+            Ok(false)
+        }
+
         fn get_approved_block(&self) -> Result<&BlockMessage, CasperError> {
             Err(CasperError::RuntimeError(
                 "get_approved_block not implemented for TestCasperWithSnapshot".to_string(),
@@ -956,12 +1012,11 @@ pub mod test_helpers {
 
         fn get_version(&self) -> i64 { 1 }
 
-        async fn validate(
-            &self,
-            _block: &BlockMessage,
-            _snapshot: &mut CasperSnapshot,
-        ) -> Result<Either<BlockError, ValidBlock>, CasperError> {
-            Ok(Either::Right(ValidBlock::Valid))
+        async fn validate(&self, _block: &BlockMessage) -> Result<IncomingValidation, CasperError> {
+            Ok(IncomingValidation {
+                dag: self.snapshot.dag.clone(),
+                verdict: Ok(Either::Right(ValidBlock::Valid)),
+            })
         }
 
         async fn validate_self_created(

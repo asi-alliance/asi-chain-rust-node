@@ -9,7 +9,8 @@ use rspace_plus_plus::rspace::errors::{HistoryError, RadixTreeError, RootError};
 use rspace_plus_plus::rspace::hashing::blake2b256_hash::Blake2b256Hash;
 use rspace_plus_plus::rspace::hashing::stable_hash_provider::{hash, hash_from_vec};
 use rspace_plus_plus::rspace::history::checkpoint_writer::{CheckpointWriter, KvCheckpointWriter};
-use rspace_plus_plus::rspace::history::cold_gc::NoopColdGc;
+use rspace_plus_plus::rspace::history::cold_gc::{ColdGc, NoopColdGc, leaves_from_roots};
+use rspace_plus_plus::rspace::history::cold_gc_lmdb::LmdbColdGc;
 use rspace_plus_plus::rspace::history::history::HistoryInstances;
 use rspace_plus_plus::rspace::history::history_reader::HistoryReader;
 use rspace_plus_plus::rspace::history::history_repository::HistoryRepository;
@@ -17,7 +18,7 @@ use rspace_plus_plus::rspace::history::history_repository_impl::HistoryRepositor
 use rspace_plus_plus::rspace::history::instances::radix_history::RadixHistory;
 use rspace_plus_plus::rspace::history::prune_guard::PruneGuard;
 use rspace_plus_plus::rspace::history::root_repository::RootRepository;
-use rspace_plus_plus::rspace::history::roots_store::{RootsStore, RootsStoreInstances};
+use rspace_plus_plus::rspace::history::roots_store::RootsStoreInstances;
 use rspace_plus_plus::rspace::hot_store_action::{
     DeleteAction, DeleteContinuations, DeleteData, DeleteJoins, HotStoreAction, InsertAction,
     InsertContinuations, InsertData, InsertJoins,
@@ -463,13 +464,17 @@ async fn do_checkpoint_binary_trie_actions_roundtrip_and_delete() {
 }
 
 #[tokio::test]
-async fn record_root_makes_root_visible_to_contains_root() {
+async fn a_recorded_root_is_held_only_while_its_trie_is_stored() {
     let repo = create_empty_repository();
     let new_root = random_blake();
-    assert!(!repo.contains_root(&new_root).unwrap());
+    assert!(!repo.root_recorded(&new_root).unwrap());
 
     repo.record_root(&new_root).unwrap();
-    assert!(repo.contains_root(&new_root).unwrap());
+    assert!(repo.root_recorded(&new_root).unwrap());
+    assert!(
+        !repo.contains_root(&new_root).unwrap(),
+        "a recorded root whose trie is not stored is not held"
+    );
     assert!(
         repo.contains_root(&RadixHistory::empty_root_node_hash())
             .unwrap()
@@ -477,26 +482,24 @@ async fn record_root_makes_root_visible_to_contains_root() {
 }
 
 #[test]
-fn reset_does_not_move_the_current_root_pointer() {
-    let repo = create_empty_repository();
+fn reset_writes_nothing_to_the_roots_store() {
+    let history_store: Arc<dyn KeyValueStore> = Arc::new(InMemoryKeyValueStore::new());
+    let roots_store: Arc<dyn KeyValueStore> = Arc::new(InMemoryKeyValueStore::new());
+    let writer = Arc::new(KvCheckpointWriter {
+        history: history_store.clone(),
+        roots: roots_store.clone(),
+    });
+    let repo = empty_repository_over(history_store, roots_store.clone(), writer);
     let (first, _) = insert_datum(1);
     let (second, _) = insert_datum(2);
     let first_root = repo.checkpoint(vec![first]).root();
-    let second_root = repo.checkpoint(vec![second]).root();
-    let current = || {
-        repo.roots_repository
-            .lock()
-            .unwrap()
-            .roots_store
-            .current_root()
-            .unwrap()
-    };
-    assert_eq!(current(), Some(second_root.clone()));
+    repo.checkpoint(vec![second]);
+    let roots_before = roots_store.to_map().unwrap();
 
     let next = repo.reset(&first_root).unwrap();
 
     assert_eq!(next.root(), first_root);
-    assert_eq!(current(), Some(second_root));
+    assert_eq!(roots_store.to_map().unwrap(), roots_before);
 }
 
 struct FailingCheckpointWriter;
@@ -520,8 +523,8 @@ fn failed_checkpoint_write_leaves_the_store_at_the_previous_root() {
         roots_store.clone(),
         Arc::new(FailingCheckpointWriter),
     );
-    let previous_root = repo.root();
     let history_before = history_store.to_map().unwrap();
+    let roots_before = roots_store.to_map().unwrap();
     let (insert, _) = insert_datum(1);
 
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -529,12 +532,7 @@ fn failed_checkpoint_write_leaves_the_store_at_the_previous_root() {
     }));
 
     assert!(outcome.is_err());
-    assert_eq!(
-        RootsStoreInstances::roots_store(roots_store)
-            .current_root()
-            .unwrap(),
-        Some(previous_root)
-    );
+    assert_eq!(roots_store.to_map().unwrap(), roots_before);
     assert_eq!(history_store.to_map().unwrap(), history_before);
 }
 
@@ -670,6 +668,7 @@ fn lock_site_metrics_count_each_call_site_separately() {
         ("roots_repository", "record_root", 1),
         ("roots_repository", "contains_root", 1),
         ("roots_repository", "reset", 1),
+        ("roots_repository", "history_reader", 2),
         ("current_history", "checkpoint", 1),
         ("current_history", "reset", 1),
         ("current_history", "history_reader", 2),
@@ -681,7 +680,7 @@ fn lock_site_metrics_count_each_call_site_separately() {
         assert!(counter(&format!("{prefix}.hold_ns")).is_some(), "{prefix}");
     }
     assert_eq!(counter("history.repository.roots_repository.checkpoint.calls"), None);
-    assert_eq!(counter("history.repository.roots_repository.lock_calls"), Some(3));
+    assert_eq!(counter("history.repository.roots_repository.lock_calls"), Some(5));
     assert_eq!(counter("history.repository.current_history.lock_calls"), Some(5));
 }
 
@@ -729,6 +728,100 @@ async fn history_reader_generic_getters_return_inserted_values() {
             .is_empty()
     );
     assert!(!reader.get_joins_proj_binary(&data_key).unwrap().is_empty());
+}
+
+/// Issue #1319. The cold-store GC sweep deletes nothing because a root
+/// whose pin expires between the cold-GC retention advance and the
+/// history sweep gets its trie swept BEFORE its refcounts are
+/// decremented.
+///
+/// `do_checkpoint` pins every root it commits. The casper driver's
+/// retention set covers only the pre/post states of blocks above the
+/// state floor; intermediate roots (e.g., the checkpoint after a
+/// block's user deploys and before its `closeBlock` system deploy) are
+/// protected only by their pin. In the pass where such a pin expires,
+/// the pre-fix code called `cold_gc_advance_retention` first (seeing
+/// the pin, so the root does not retire) and then `prune_history_atomic`
+/// (which evicted the pin and swept the root's trie). The next pass
+/// retires the root but `leaves_from_roots` finds no leaves because the
+/// trie is gone — refcounts never reach zero and the sweep deletes
+/// nothing.
+///
+/// The fix evicts expired pins once per pass BEFORE the cold-GC advance,
+/// and passes the same post-eviction pin set to both the advance and
+/// the history sweep. That lets the retiring-root walk still read the
+/// trie, decrement leaves to zero, and the sweep delete them.
+#[tokio::test]
+async fn cold_gc_sweeps_a_leaf_only_an_expired_intermediate_root_referenced() {
+    let leaf_store: Arc<dyn KeyValueStore> = Arc::new(InMemoryKeyValueStore::new());
+    let cold_gc = Arc::new(LmdbColdGc::new(
+        Arc::new(InMemoryKeyValueStore::new()),
+        Arc::new(InMemoryKeyValueStore::new()),
+    ));
+    let mut repo = create_empty_repository();
+    repo.leaf_store = leaf_store.clone();
+    repo.prune_guard = cold_gc.prune_guard().unwrap();
+    repo.cold_gc = cold_gc.clone();
+    let history = repo.history_kv_store.clone();
+    let channel = "intermediate-channel".to_string();
+    let replace = |d: Datum<String>| {
+        HotStoreAction::Insert(InsertAction::InsertData(InsertData {
+            channel: channel.clone(),
+            data: vec![d],
+        }))
+    };
+
+    let current = datum(2);
+    let intermediate = repo.checkpoint(vec![replace(datum(1))]);
+    let block = intermediate.checkpoint(vec![replace(current.clone())]);
+    let intermediate_root = intermediate.root();
+    let block_root = block.root();
+    let intermediate_leaves =
+        leaves_from_roots(history.as_ref(), std::slice::from_ref(&intermediate_root)).unwrap();
+    let block_leaves =
+        leaves_from_roots(history.as_ref(), std::slice::from_ref(&block_root)).unwrap();
+    let only_intermediate: Vec<Blake2b256Hash> = intermediate_leaves
+        .difference(&block_leaves)
+        .cloned()
+        .collect();
+    assert_eq!(only_intermediate.len(), 1);
+    let leaf = only_intermediate[0].clone();
+    let stored_key = bincode::serialize(&leaf).unwrap();
+    assert!(leaf_store.get_one(&stored_key).unwrap().is_some());
+
+    let mut retired = 0;
+    let mut deleted = 0;
+    for _ in 0..6 {
+        let pass = block.begin_prune_pass();
+        retired += block
+            .cold_gc_advance_retention(std::slice::from_ref(&block_root), &pass)
+            .unwrap()
+            .len();
+        block
+            .prune_history_atomic_in_pass(std::slice::from_ref(&block_root), &pass)
+            .unwrap();
+        deleted += block.cold_gc_sweep().unwrap().deleted;
+    }
+
+    assert_eq!(retired, 1, "the intermediate root must leave the retention set");
+    assert_eq!(
+        (
+            cold_gc.refcount(&leaf).unwrap(),
+            deleted,
+            leaf_store.get_one(&stored_key).unwrap().is_some()
+        ),
+        (0, 1, false),
+        "the leaf only the expired intermediate root referenced must be swept: (refcount, \
+         deleted, still in cold store)"
+    );
+    assert_eq!(
+        block
+            .get_history_reader(&block_root)
+            .unwrap()
+            .base()
+            .get_data(&channel),
+        vec![current]
+    );
 }
 
 #[tokio::test]
@@ -866,6 +959,7 @@ fn empty_repository_over(
         rspace_importer: Arc::new(EmptyImporter),
         prune_guard: Arc::new(PruneGuard::new()),
         cold_gc: Arc::new(NoopColdGc),
+        strict_missing_leaf: false,
         _marker: std::marker::PhantomData,
     }
 }
@@ -874,9 +968,7 @@ fn create_inmem_cold_store() -> Arc<dyn KeyValueStore> { Arc::new(InMemoryKeyVal
 
 struct EmptyExporter;
 
-impl RSpaceExporter for EmptyExporter {
-    fn get_root(&self) -> Result<KeyHash, RootError> { todo!() }
-}
+impl RSpaceExporter for EmptyExporter {}
 
 impl TrieExporter for EmptyExporter {
     fn get_nodes(

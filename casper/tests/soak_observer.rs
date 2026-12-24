@@ -10,7 +10,7 @@ use block_storage::rust::dag::block_dag_key_value_storage::{
 use block_storage::rust::key_value_block_store::KeyValueBlockStore;
 use casper::rust::block_status::{BlockError, InvalidBlock, ValidBlock};
 use casper::rust::casper::{
-    Casper, CasperShardConf, CasperSnapshot, DeployError, MultiParentCasper,
+    Casper, CasperShardConf, CasperSnapshot, DeployError, IncomingValidation, MultiParentCasper,
 };
 use casper::rust::engine::engine::Engine;
 use casper::rust::engine::engine_cell::EngineCell;
@@ -292,6 +292,12 @@ impl Casper for AttachedCasper {
     fn dag_contains(&self, _: &BlockHash) -> Result<bool, CasperError> {
         panic!("observer invoked consensus")
     }
+    fn state_root_recorded(
+        &self,
+        _: &rspace_plus_plus::rspace::hashing::blake2b256_hash::Blake2b256Hash,
+    ) -> Result<bool, CasperError> {
+        panic!("observer invoked consensus")
+    }
     fn get_approved_block(&self) -> Result<&BlockMessage, CasperError> {
         panic!("observer invoked consensus")
     }
@@ -305,11 +311,7 @@ impl Casper for AttachedCasper {
         panic!("observer invoked consensus")
     }
     fn get_version(&self) -> i64 { panic!("observer invoked consensus") }
-    async fn validate(
-        &self,
-        _: &BlockMessage,
-        _: &mut CasperSnapshot,
-    ) -> Result<Either<BlockError, ValidBlock>, CasperError> {
+    async fn validate(&self, _: &BlockMessage) -> Result<IncomingValidation, CasperError> {
         panic!("observer invoked consensus")
     }
     async fn validate_self_created(

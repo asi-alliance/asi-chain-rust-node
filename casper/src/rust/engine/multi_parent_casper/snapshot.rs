@@ -20,7 +20,7 @@ use prost::bytes::Bytes;
 use shared::rust::blocking::in_blocking;
 use shared::rust::store::key_value_store::KvStoreError;
 
-use super::types::{CommitteeExitProof, MultiParentCasperImpl};
+use super::types::{CommitteeExitProof, MainChainTips, MultiParentCasperImpl};
 use crate::rust::casper::{CasperSnapshot, OnChainCasperState};
 use crate::rust::errors::CasperError;
 use crate::rust::finality::floor::{active_latest_messages, Floor};
@@ -39,6 +39,65 @@ use crate::rust::util::proto_util;
 /// consensus-critical value, so a rounded estimate (rather than a
 /// per-deploy actual-byte sum) is intentional.
 const DEPLOY_SIG_BYTES_ESTIMATE: f64 = 65.0;
+
+/// Drop parent candidates whose height is outside the parent-depth window
+/// around the anchor (index 0 after the ghost-main-parent sort). The
+/// post-coverage depth cap below would drop these anyway; running the drop
+/// here keeps `prune_dag_covered_parents` from paying a full DAG-ancestry
+/// walk for a candidate that cannot be kept. This fixes the #1273 case in
+/// which a bonded validator's latest message sits ~25k heights below the
+/// frontier and the coverage walk from every recent tip crosses the whole
+/// gap before the depth cap discards the candidate anyway.
+///
+/// Anchor is the first candidate (ghost main parent after the sort, or the
+/// lone approved-block fallback), matching the post-coverage depth cap's
+/// `anchor_index = 0`. When `own_latest_message` is one of the dropped
+/// candidates, emit the same warning the depth cap would have emitted so
+/// the proposer still learns that its own tip left the window.
+fn prefilter_candidates_by_depth(
+    dag: &KeyValueDagRepresentation,
+    parents: Vec<BlockMessage>,
+    max_parent_depth: i32,
+    own_latest_message: Option<&BlockHash>,
+) -> Result<Vec<BlockMessage>, CasperError> {
+    if max_parent_depth == i32::MAX || parents.len() <= 1 {
+        return Ok(parents);
+    }
+    let depth = max_parent_depth as i64;
+    let anchor_number = dag.block_number_unsafe(&parents[0].block_hash)?;
+    let mut kept = Vec::with_capacity(parents.len());
+    for (idx, candidate) in parents.into_iter().enumerate() {
+        if idx == 0 {
+            kept.push(candidate);
+            continue;
+        }
+        let number = dag.block_number_unsafe(&candidate.block_hash)?;
+        if (number - anchor_number).abs() <= depth {
+            kept.push(candidate);
+        } else if own_latest_message == Some(&candidate.block_hash) {
+            tracing::warn!(
+                target: "f1r3fly.casper.recovery",
+                own_latest = %PrettyPrinter::build_string_bytes(&candidate.block_hash),
+                own_number = number,
+                head_number = anchor_number,
+                max_parent_depth = depth,
+                "this validator's own latest message is outside the parent-depth window \
+                 around fork choice's head and cannot be cited: its own work leaves its \
+                 own cone and can only return by re-proposal from the pool"
+            );
+        } else {
+            tracing::debug!(
+                target: "f1r3fly.casper.parent_selection",
+                candidate = %PrettyPrinter::build_string_bytes(&candidate.block_hash),
+                candidate_number = number,
+                anchor_number,
+                max_parent_depth = depth,
+                "pre-coverage depth filter dropped candidate outside the parent-depth window"
+            );
+        }
+    }
+    Ok(kept)
+}
 
 /// Collapse the parent set to a single deploy-free parent that DAG-covers
 /// every other candidate. No tip content is lost: covering means every other
@@ -320,7 +379,8 @@ pub(crate) async fn compute_snapshot(
     for validator in unheld_validators {
         valid_latest_msgs.remove(&validator);
     }
-    let (parent_blocks_list, missing) = load_parent_bodies(&this.block_store, &valid_latest_metas)?;
+    let (mut sorted_parents_list, missing) =
+        load_parent_bodies(&this.block_store, &valid_latest_metas)?;
     exclude_missing_retired_parents(this, &dag, &missing, &mut valid_latest_msgs).await?;
 
     // Sealed-floor: LMD-GHOST main-parent selection. Compute the ghost
@@ -335,50 +395,16 @@ pub(crate) async fn compute_snapshot(
     // finalization-anchored. A proposer-side parent filter cannot be a consensus-safety
     // mechanism (validators replay declared parents, not fork-choice), so it
     // was redundant. See docs/sealed-floor-merge-v2-status.md.
-    let fork_choice_floor = crate::rust::finality::floor::fork_choice_floor(
-        &dag,
-        &this.block_store,
-        valid_latest_msgs.values(),
-        BlockMetadata::from_block(&this.approved_block, None, None, None),
-        crate::rust::safety::clique_oracle::FtThreshold::from_ppm(
-            this.casper_shard_conf.fault_tolerance_threshold_ppm,
-        ),
+    let floor = fork_choice_floor(this, &dag, &valid_latest_msgs).await?;
+    order_by_fork_choice(
+        this,
+        &mut dag,
+        &floor,
+        valid_latest_msgs.clone(),
+        &mut sorted_parents_list,
+        |block| &block.block_hash,
     )
     .await?;
-    let fork_choice = this
-        .estimator
-        .tips_with_latest_messages(
-            &mut dag,
-            &fork_choice_floor,
-            valid_latest_msgs.clone(),
-            this.casper_shard_conf.max_number_of_parents,
-            Some(this.casper_shard_conf.max_parent_depth),
-        )
-        .await?;
-    // Fork choice's head is where its descent stops, which need not be anyone's
-    // latest message, so the main parent is the best-ranked tip that is a
-    // candidate.
-    let ghost_main_parent = fork_choice
-        .tips
-        .iter()
-        .find(|tip| parent_blocks_list.iter().any(|b| b.block_hash == **tip))
-        .cloned();
-    if ghost_main_parent.is_none() && !parent_blocks_list.is_empty() {
-        tracing::warn!(
-            target: "f1r3fly.casper.parent_selection",
-            ranked_tips = fork_choice.tips.len(),
-            candidates = parent_blocks_list.len(),
-            "fork choice ranked none of the candidate parents; the main parent falls back to block-hash order"
-        );
-    }
-    let mut sorted_parents_list = parent_blocks_list;
-    sorted_parents_list.sort_by(|a, b| {
-        let a_main = ghost_main_parent.as_ref() == Some(&a.block_hash);
-        let b_main = ghost_main_parent.as_ref() == Some(&b.block_hash);
-        b_main
-            .cmp(&a_main)
-            .then_with(|| a.block_hash.cmp(&b.block_hash))
-    });
     // The candidate set IS the latest-message frontier. Parent selection
     // only ORDERS it (the ghost-first sort above) and never drops tips: a
     // block that merges every tip keeps every branch's state in its cone,
@@ -395,16 +421,31 @@ pub(crate) async fn compute_snapshot(
     };
 
     let unfiltered_parents_count = unfiltered_parents.len();
-    let compacted_parents = prune_dag_covered_parents(&dag, unfiltered_parents)?;
 
     // The proposer's OWN latest message, so the caps below can protect it or
     // report dropping it. Dropping it is self-orphaning: this validator's own
-    // work leaves its own cone, and nothing else will put it back.
+    // work leaves its own cone, and nothing else will put it back. Computed
+    // ahead of `prefilter_candidates_by_depth` so the pre-filter can mirror
+    // the depth cap's own-tip warning for drops that happen before the
+    // coverage walk.
     let own_latest_message: Option<BlockHash> = this.validator_id.as_ref().and_then(|id| {
         valid_latest_msgs
             .get(&Bytes::from(id.public_key.bytes.clone()))
             .cloned()
     });
+
+    // #1273: drop candidates the depth cap below would drop anyway before
+    // calling `prune_dag_covered_parents`. A latest message far below the
+    // frontier is outside the parent-depth window and cannot be kept, but the
+    // coverage walk from a recent tip up through the whole gap can still cost
+    // hundreds of milliseconds and ~80k metadata reads per snapshot.
+    let unfiltered_parents = prefilter_candidates_by_depth(
+        &dag,
+        unfiltered_parents,
+        this.casper_shard_conf.max_parent_depth,
+        own_latest_message.as_ref(),
+    )?;
+    let compacted_parents = prune_dag_covered_parents(&dag, unfiltered_parents)?;
 
     // C15 / Smell-3: shared wire-convention constant — see
     // `crate::rust::casper::UNLIMITED_PARENTS`.
@@ -724,11 +765,7 @@ pub(crate) async fn compute_snapshot(
     }
     let last_finalized_block = dag.last_finalized_block();
     record_dag_cardinality_metrics(&dag);
-    let chain_id = this.block_dag_storage.genesis_hash()?.ok_or_else(|| {
-        CasperError::RuntimeError(
-            "the genesis hash is unknown, so the node's chain identity is unknown".to_string(),
-        )
-    })?;
+    let chain_id = chain_id(this)?;
 
     let mut snapshot = CasperSnapshot {
         chain_id,
@@ -792,6 +829,66 @@ fn cite_no_twins(snapshot: &mut CasperSnapshot) -> Result<(), CasperError> {
     Ok(())
 }
 
+async fn fork_choice_floor(
+    this: &MultiParentCasperImpl,
+    dag: &KeyValueDagRepresentation,
+    latest: &HashMap<Validator, BlockHash>,
+) -> Result<BlockMetadata, CasperError> {
+    crate::rust::finality::floor::fork_choice_floor(
+        dag,
+        &this.block_store,
+        latest.values(),
+        BlockMetadata::from_block(&this.approved_block, None, None, None),
+        crate::rust::safety::clique_oracle::FtThreshold::from_ppm(
+            this.casper_shard_conf.fault_tolerance_threshold_ppm,
+        ),
+    )
+    .await
+}
+
+async fn order_by_fork_choice<T>(
+    this: &MultiParentCasperImpl,
+    dag: &mut KeyValueDagRepresentation,
+    floor: &BlockMetadata,
+    latest: HashMap<Validator, BlockHash>,
+    candidates: &mut [T],
+    hash: impl Fn(&T) -> &BlockHash,
+) -> Result<(), CasperError> {
+    let fork_choice = this
+        .estimator
+        .tips_with_latest_messages(
+            dag,
+            floor,
+            latest,
+            this.casper_shard_conf.max_number_of_parents,
+            Some(this.casper_shard_conf.max_parent_depth),
+        )
+        .await?;
+    // Fork choice's head is where its descent stops, which need not be anyone's
+    // latest message, so the main parent is the best-ranked tip that is a
+    // candidate.
+    let ghost_main_parent = fork_choice
+        .tips
+        .iter()
+        .find(|tip| candidates.iter().any(|candidate| hash(candidate) == *tip));
+    if ghost_main_parent.is_none() && !candidates.is_empty() {
+        tracing::warn!(
+            target: "f1r3fly.casper.parent_selection",
+            ranked_tips = fork_choice.tips.len(),
+            candidates = candidates.len(),
+            "fork choice ranked none of the candidate parents; the main parent falls back to block-hash order"
+        );
+    }
+    candidates.sort_by(|a, b| {
+        let a = hash(a);
+        let b = hash(b);
+        let a_main = ghost_main_parent == Some(a);
+        let b_main = ghost_main_parent == Some(b);
+        b_main.cmp(&a_main).then_with(|| a.cmp(b))
+    });
+    Ok(())
+}
+
 pub(crate) async fn estimator(
     this: &MultiParentCasperImpl,
     dag: &mut KeyValueDagRepresentation,
@@ -807,22 +904,53 @@ pub(crate) async fn estimator(
     // makes `show_main_chain` return a chain rooted at height 0.
     let mut valid_latest: HashMap<Validator, BlockHash> =
         HashMap::with_capacity(latest_message_hashes.len());
-    for (validator, hash) in latest_message_hashes.iter() {
-        if invalid_latest_messages.contains_key(validator) {
+    for (validator, hash) in latest_message_hashes {
+        if invalid_latest_messages.contains_key(&validator) {
             continue;
         }
-        if dag.own_testimony(validator, hash)?.is_none() {
+        if dag.own_testimony(&validator, &hash)?.is_none() {
             continue;
         }
-        valid_latest.insert(validator.clone(), hash.clone());
+        valid_latest.insert(validator, hash);
     }
 
     if valid_latest.is_empty() {
-        Ok(vec![this.approved_block.block_hash.clone()])
-    } else {
-        let unique_hashes: HashSet<BlockHash> = valid_latest.values().cloned().collect();
-        Ok(unique_hashes.into_iter().collect())
+        return Ok(vec![this.approved_block.block_hash.clone()]);
     }
+    if valid_latest.len() == 1 {
+        return Ok(valid_latest.into_values().collect());
+    }
+    let sequence = dag.publication_sequence();
+    let floor = fork_choice_floor(this, dag, &valid_latest).await?;
+    let mut cache = this.main_chain_tips.lock().await;
+    if let Some(entry) = cache.as_ref().filter(|entry| {
+        entry.sequence == sequence
+            && entry.floor == floor.block_hash
+            && entry.latest == valid_latest
+    }) {
+        return Ok(entry.tips.clone());
+    }
+    let mut tips: Vec<_> = valid_latest.values().cloned().collect();
+    order_by_fork_choice(this, dag, &floor, valid_latest.clone(), &mut tips, |hash| {
+        hash
+    })
+    .await?;
+    tips.dedup();
+    *cache = Some(MainChainTips {
+        sequence,
+        floor: floor.block_hash,
+        latest: valid_latest,
+        tips: tips.clone(),
+    });
+    Ok(tips)
+}
+
+pub(crate) fn chain_id(this: &MultiParentCasperImpl) -> Result<BlockHash, CasperError> {
+    this.block_dag_storage.genesis_hash()?.ok_or_else(|| {
+        CasperError::RuntimeError(
+            "the genesis hash is unknown, so the node's chain identity is unknown".to_string(),
+        )
+    })
 }
 
 pub(crate) async fn get_on_chain_state(
@@ -891,8 +1019,8 @@ mod tests {
     use rspace_plus_plus::rspace::shared::in_mem_store_manager::InMemoryStoreManager;
 
     use super::{
-        committee_exit_proof_matches, deploy_scope_cache_key_matches, prune_dag_covered_parents,
-        CommitteeExitProof,
+        committee_exit_proof_matches, deploy_scope_cache_key_matches,
+        prefilter_candidates_by_depth, prune_dag_covered_parents, CommitteeExitProof,
     };
 
     #[test]
@@ -1196,5 +1324,115 @@ mod tests {
             2,
             "neither parent proves coverage, so the set is kept whole"
         );
+    }
+
+    // #1273 regression: a candidate whose height is outside the parent-depth
+    // window must be dropped before `prune_dag_covered_parents` runs, so the
+    // coverage walk does not traverse the whole gap for a candidate the depth
+    // cap would drop anyway.
+    #[tokio::test]
+    async fn prefilter_drops_stale_candidate_outside_depth_window() {
+        let mut kvm = InMemoryStoreManager::new();
+        let dag_storage = BlockDagKeyValueStorage::new(&mut kvm)
+            .await
+            .expect("dag storage");
+
+        let genesis = block_implicits::get_random_block(
+            Some(0),
+            Some(0),
+            None,
+            None,
+            None,
+            None,
+            Some(0),
+            Some(Vec::new()),
+            Some(Vec::new()),
+            Some(Vec::new()),
+            Some(Vec::new()),
+            None,
+            Some("test".to_string()),
+            None,
+        );
+        dag_storage
+            .insert(&genesis, InsertMode::Approved)
+            .expect("insert genesis");
+
+        // A single-chain spine from genesis up to height 20. Each block
+        // descends from the one before. The stale candidate sits at height 5,
+        // the fork-choice head at height 20.
+        let mut spine = vec![genesis.clone()];
+        for h in 1..=20_i64 {
+            let prev = spine.last().unwrap().block_hash.clone();
+            let block = block_implicits::get_random_block(
+                Some(h),
+                Some(h as i32),
+                None,
+                None,
+                None,
+                None,
+                Some(h),
+                Some(vec![prev]),
+                Some(Vec::new()),
+                Some(Vec::new()),
+                Some(Vec::new()),
+                None,
+                Some("test".to_string()),
+                None,
+            );
+            dag_storage
+                .insert(&block, InsertMode::Normal)
+                .expect("insert spine block");
+            spine.push(block);
+        }
+        let stale = spine[5].clone();
+        let head = spine[20].clone();
+        let dag = dag_storage.get_representation().expect("dag");
+
+        // max_parent_depth = 5; |20 - 5| = 15 > 5, so the stale candidate is
+        // outside the window around the head and must be dropped.
+        let kept = prefilter_candidates_by_depth(&dag, vec![head.clone(), stale.clone()], 5, None)
+            .expect("prefilter");
+        assert_eq!(kept.len(), 1, "stale candidate must be pre-filtered");
+        assert_eq!(kept[0].block_hash, head.block_hash, "head is kept");
+
+        // max_parent_depth = i32::MAX is the "no cap" sentinel; nothing is
+        // filtered, matching the depth cap's own passthrough.
+        let uncapped =
+            prefilter_candidates_by_depth(&dag, vec![head.clone(), stale.clone()], i32::MAX, None)
+                .expect("prefilter uncapped");
+        assert_eq!(uncapped.len(), 2, "uncapped depth preserves all candidates");
+
+        // A candidate inside the window stays. head at 20, mid at 18, depth 5
+        // → |20 - 18| = 2 <= 5.
+        let mid = spine[18].clone();
+        let in_window =
+            prefilter_candidates_by_depth(&dag, vec![head.clone(), mid.clone()], 5, None)
+                .expect("prefilter in-window");
+        assert_eq!(in_window.len(), 2);
+        assert_eq!(in_window[0].block_hash, head.block_hash);
+        assert_eq!(in_window[1].block_hash, mid.block_hash);
+
+        // Single-candidate input is a passthrough; guards against regressing
+        // the invariant that the main parent never drops out of its own slot.
+        let anchor_preserved = prefilter_candidates_by_depth(&dag, vec![head.clone()], 5, None)
+            .expect("prefilter single candidate");
+        assert_eq!(anchor_preserved.len(), 1);
+        assert_eq!(anchor_preserved[0].block_hash, head.block_hash);
+
+        // When the dropped candidate is the proposer's own latest message,
+        // the pre-filter still drops it (own-tip protection lives in the
+        // count cap, not here) but mirrors the depth cap's warning. We
+        // cannot easily assert the tracing output here, so we just confirm
+        // the drop still happens with `own_latest_message` pointing at it.
+        let own = stale.block_hash.clone();
+        let kept_with_own =
+            prefilter_candidates_by_depth(&dag, vec![head.clone(), stale.clone()], 5, Some(&own))
+                .expect("prefilter with own-latest");
+        assert_eq!(
+            kept_with_own.len(),
+            1,
+            "stale is dropped even when it is the proposer's own tip"
+        );
+        assert_eq!(kept_with_own[0].block_hash, head.block_hash);
     }
 }

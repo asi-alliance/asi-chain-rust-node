@@ -59,6 +59,22 @@ pub struct CommitteeExitProof {
     pub floor_number: i64,
 }
 
+pub struct PendingDeploysView {
+    pub last_finalized_block: BlockHash,
+    pub latest_messages: imbl::HashMap<Validator, BlockHash>,
+    pub latest_block_number: i64,
+    pub deploy_lifespan: i64,
+    pub deploys_in_scope: Arc<dashmap::DashSet<Bytes>>,
+    pub rejected_in_scope: Arc<dashmap::DashSet<Bytes>>,
+}
+
+pub struct MainChainTips {
+    pub(super) sequence: u64,
+    pub(super) floor: BlockHash,
+    pub(super) latest: HashMap<Validator, BlockHash>,
+    pub(super) tips: Vec<BlockHash>,
+}
+
 pub struct MultiParentCasperImpl {
     pub observer: Arc<std::sync::OnceLock<crate::rust::soak_observer::ObserverBinding>>,
     pub ingest: IngestHandle,
@@ -77,6 +93,7 @@ pub struct MultiParentCasperImpl {
     /// merge time. Callers reach the manager by cloning the `Arc` directly.
     pub runtime_manager: Arc<RuntimeManager>,
     pub estimator: Estimator,
+    pub main_chain_tips: tokio::sync::Mutex<Option<MainChainTips>>,
     pub block_store: KeyValueBlockStore,
     pub block_dag_storage: BlockDagKeyValueStorage,
     pub deploy_storage: Arc<KeyValueDeployStorage>,
@@ -134,6 +151,8 @@ pub struct MultiParentCasperImpl {
     /// validator's latest-message hash and is reused until that message
     /// changes or the proof floor is no longer finalized.
     pub committee_exit_proofs: Arc<dashmap::DashMap<Validator, CommitteeExitProof>>,
+    pub pending_deploys_view: Arc<PlMutex<Option<Arc<PendingDeploysView>>>>,
+    pub pending_deploys_refresh: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl MultiParentCasperImpl {

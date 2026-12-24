@@ -345,9 +345,21 @@ pub async fn setup_node_program<T: TransportLayer + Send + Sync + Clone + 'stati
 
     // RNode key-value store manager / manages LMDB databases
     let mut rnode_store_manager = {
-        use casper::rust::storage::rnode_key_value_store_manager::new_key_value_store_manager;
+        use casper::rust::storage::rnode_key_value_store_manager::{
+            deploy_storage_env_size, new_key_value_store_manager,
+        };
 
-        new_key_value_store_manager(conf.storage.data_dir, None)
+        let deploy_max_bytes = conf.casper.deploy_admission.max_bytes;
+        // Issue #1256: the deploy LMDB env is sized from the admission byte
+        // limit so an over-configured node cannot admit more deploys than
+        // the store can hold.
+        tracing::info!(
+            target: "f1r3fly.casper.deploy.storage",
+            max_bytes = deploy_max_bytes,
+            map_size = deploy_storage_env_size(Some(deploy_max_bytes)) as u64,
+            "Deploy storage LMDB env sized from casper.deploy-admission.max-bytes"
+        );
+        new_key_value_store_manager(conf.storage.data_dir, None, Some(deploy_max_bytes))
     };
 
     // Block storage
@@ -467,7 +479,7 @@ pub async fn setup_node_program<T: TransportLayer + Send + Sync + Clone + 'stati
             .map_err(|e| CasperError::Other(format!("Failed to get eval stores: {}", e)))?;
 
         rho_runtime::create_runtime_from_kv_store(
-            eval_stores,
+            eval_stores.with_cold_compression(conf.storage.cold_store_compression),
             casper::rust::genesis::genesis::Genesis::default_mergeable_tags_arc(),
             false,
             &mut Vec::new(),
@@ -526,7 +538,7 @@ pub async fn setup_node_program<T: TransportLayer + Send + Sync + Clone + 'stati
 
         tracing::debug!("[Setup] Creating RuntimeManager with history...");
         let result = RuntimeManager::create_with_history_config_with_cold_gc(
-            rspace_stores,
+            rspace_stores.with_cold_compression(conf.storage.cold_store_compression),
             mergeable_store,
             Genesis::default_mergeable_tags_arc(),
             external_services.clone(),
@@ -545,6 +557,7 @@ pub async fn setup_node_program<T: TransportLayer + Send + Sync + Clone + 'stati
             },
             Arc::new(ReplayLock::with_permits(validation_width + 2)),
             cold_gc,
+            conf.casper.enable_strict_missing_leaf,
         );
         tracing::debug!("[Setup] RuntimeManager created successfully");
         result
@@ -574,7 +587,8 @@ pub async fn setup_node_program<T: TransportLayer + Send + Sync + Clone + 'stati
             let rspace_stores = rnode_store_manager
                 .r_space_stores()
                 .await
-                .map_err(|e| CasperError::Other(format!("Failed to get rspace stores: {}", e)))?;
+                .map_err(|e| CasperError::Other(format!("Failed to get rspace stores: {}", e)))?
+                .with_cold_compression(conf.storage.cold_store_compression);
             reporting_casper::rho_reporter(
                 &rspace_stores,
                 runtime_manager.replay_lock(),
@@ -809,7 +823,7 @@ pub async fn setup_node_program<T: TransportLayer + Send + Sync + Clone + 'stati
             Arc::new(runtime_manager.clone()),
             estimator.clone(),
             // Explicit parameters
-            ingest,
+            ingest.clone(),
             conf.casper.clone(),
             !conf.protocol_client.disable_lfs,
             conf.protocol_server.disable_state_exporter,
@@ -1030,6 +1044,8 @@ pub async fn setup_node_program<T: TransportLayer + Send + Sync + Clone + 'stati
         let transport_layer_clone = transport_layer.clone();
         let rp_connections_clone = rp_connections.clone();
         let rp_conf_cell_clone = rp_conf_cell.clone();
+        let ingest_clone = ingest.clone();
+        let casper_launch_clone = casper_launch.clone();
         let fork_choice_check_interval = conf.casper.fork_choice_check_if_stale_interval;
         let fork_choice_stale_threshold = conf.casper.fork_choice_stale_threshold;
 
@@ -1038,6 +1054,8 @@ pub async fn setup_node_program<T: TransportLayer + Send + Sync + Clone + 'stati
             let transport_layer = transport_layer_clone.clone();
             let rp_connections = rp_connections_clone.clone();
             let rp_conf_cell = rp_conf_cell_clone.clone();
+            let ingest = ingest_clone.clone();
+            let casper_launch = casper_launch_clone.clone();
 
             Box::pin(async move {
                 // Sleep first
@@ -1047,6 +1065,18 @@ pub async fn setup_node_program<T: TransportLayer + Send + Sync + Clone + 'stati
                 let rp_conf = rp_conf_cell
                     .read()
                     .map_err(|e| CasperError::Other(e.to_string()))?;
+
+                if casper::rust::engine::running::sync_state_if_below_horizon(
+                    &engine_cell,
+                    &ingest,
+                    casper_launch.as_ref(),
+                    &transport_layer,
+                    &rp_conf,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
 
                 debug!(stale_threshold = ?fork_choice_stale_threshold, "Checking fork choice staleness");
                 // Call the standalone function
