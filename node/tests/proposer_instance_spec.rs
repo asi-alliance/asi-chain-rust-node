@@ -40,7 +40,7 @@ async fn proposer_handles_heartbeat_after_missing_precharge_reply() {
         construct_deploy::basic_deploy_data(41, None, Some(node.genesis.shard_id.clone())).unwrap();
     let sig = deploy.sig.clone();
     assert!(matches!(
-        node.casper.deploy(deploy).unwrap(),
+        node.casper.deploy(deploy, None).unwrap(),
         Either::Right(_)
     ));
     let proposer = new_proposer(

@@ -165,7 +165,7 @@ async fn parallel_slashes(ctx: &TestContext) -> ParallelSlashes {
         .expect("build deploy a");
     nodes[1]
         .casper
-        .deploy(deploy_data_a)
+        .deploy(deploy_data_a, None)
         .expect("validator 1 deploy");
     let block_1 = nodes[1]
         .create_block_unsafe(&[])
@@ -180,7 +180,7 @@ async fn parallel_slashes(ctx: &TestContext) -> ParallelSlashes {
         .expect("build deploy b");
     nodes[2]
         .casper
-        .deploy(deploy_data_b)
+        .deploy(deploy_data_b, None)
         .expect("validator 2 deploy");
     let block_2 = nodes[2]
         .create_block_unsafe(&[])
@@ -247,7 +247,7 @@ async fn slash_for_equivocator_survives_multi_parent_merge() {
         .expect("build marker deploy");
     nodes[1]
         .casper
-        .deploy(marker_deploy)
+        .deploy(marker_deploy, None)
         .expect("validator 1 deploys marker");
     let merge_block = nodes[1]
         .create_block_unsafe(&[])
@@ -328,7 +328,7 @@ async fn a_slash_the_merged_parents_carry_is_not_re_issued() {
         .expect("build marker deploy");
     nodes[1]
         .casper
-        .deploy(marker_deploy)
+        .deploy(marker_deploy, None)
         .expect("validator 1 deploys marker");
     let merge_block = nodes[1]
         .create_block_unsafe(&[])
@@ -393,7 +393,7 @@ async fn slash_survives_merge_with_pre_slash_sibling() {
         .expect("build deploy a");
     nodes[1]
         .casper
-        .deploy(deploy_data_a)
+        .deploy(deploy_data_a, None)
         .expect("validator 1 deploy");
     let slash_block = nodes[1]
         .create_block_unsafe(&[])
@@ -410,7 +410,7 @@ async fn slash_survives_merge_with_pre_slash_sibling() {
         .expect("build deploy b");
     nodes[2]
         .casper
-        .deploy(deploy_data_b)
+        .deploy(deploy_data_b, None)
         .expect("validator 2 deploy");
     let pre_slash_block = nodes[2]
         .create_block_unsafe(&[])
@@ -435,7 +435,7 @@ async fn slash_survives_merge_with_pre_slash_sibling() {
         .expect("build marker deploy");
     nodes[1]
         .casper
-        .deploy(marker_deploy)
+        .deploy(marker_deploy, None)
         .expect("validator 1 deploys marker");
     let merge_block = nodes[1]
         .create_block_unsafe(&[])
@@ -538,7 +538,7 @@ async fn a_view_lagging_its_finalized_frontier_slashes_and_peers_accept() {
 
     nodes[1]
         .casper
-        .deploy(deploy(20))
+        .deploy(deploy(20), None)
         .expect("validator 1 deploys");
     let validator = nodes[1]
         .validator_id_opt
