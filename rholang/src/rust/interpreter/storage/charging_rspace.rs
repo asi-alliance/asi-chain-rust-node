@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use models::rhoapi::tagged_continuation::TaggedCont;
 use models::rhoapi::{BindPattern, ListParWithRandom, Par, TaggedContinuation};
 use rspace_plus_plus::rspace::checkpoint::{Checkpoint, SoftCheckpoint};
 use rspace_plus_plus::rspace::errors::RSpaceError;
@@ -39,6 +40,16 @@ pub async fn reissued<F: std::future::Future>(operation: F) -> F::Output {
 
 fn is_reissue() -> bool { REISSUE.try_with(|_| ()).is_ok() }
 
+fn legacy_consume_id(continuation: &TaggedContinuation) -> Result<Vec<u8>, InterpreterError> {
+    match continuation.tagged_cont.as_ref() {
+        Some(TaggedCont::ParBody(body)) => Ok(body.random_state.clone()),
+        Some(TaggedCont::ScalaBodyRef(value)) => Ok(value.to_be_bytes().to_vec()),
+        None => Err(InterpreterError::SetupError(
+            "Missing continuation".to_string(),
+        )),
+    }
+}
+
 impl ChargingRSpace {
     pub fn charging_rspace<T>(
         space: T,
@@ -72,11 +83,15 @@ impl ChargingRSpace {
                 check_nesting(&channels)?;
                 check_nesting(&patterns)?;
                 check_nesting(&continuation)?;
-                if !is_reissue() {
+                let legacy = !self.cost.defers_refunds();
+                if legacy || !is_reissue() {
                     self.cost
                         .charge(storage_cost_consume(&channels, &patterns, &continuation))?;
                 }
 
+                let trigger = legacy
+                    .then(|| legacy_consume_id(&continuation))
+                    .transpose()?;
                 let channels_count = channels.len() as i64;
                 let consume_res = search_charge::charged(
                     self.search_charger.clone(),
@@ -91,6 +106,7 @@ impl ChargingRSpace {
                         .map(|(cont, data_list)| (cont, data_list.as_slice())),
                     persist,
                     channels_count,
+                    trigger.as_deref(),
                     self.cost.clone(),
                 )?;
                 Ok(consume_res)
@@ -107,10 +123,12 @@ impl ChargingRSpace {
             > {
                 check_nesting(&channel)?;
                 check_nesting(&data)?;
-                if !is_reissue() {
+                let legacy = !self.cost.defers_refunds();
+                if legacy || !is_reissue() {
                     self.cost.charge(storage_cost_produce(&channel, &data))?;
                 }
 
+                let trigger = legacy.then(|| data.random_state.clone());
                 let produce_res = search_charge::charged(
                     self.search_charger.clone(),
                     self.space.produce(channel, data, persist),
@@ -122,6 +140,7 @@ impl ChargingRSpace {
                         .map(|(cont, data_list, _)| (cont, data_list.as_slice())),
                     persist,
                     1,
+                    trigger.as_deref(),
                     self.cost.clone(),
                 )?;
                 Ok(produce_res)
@@ -285,20 +304,23 @@ fn handle_result(
     )>,
     triggered_by_persistent: bool,
     triggered_by_channels_count: i64,
+    legacy_trigger: Option<&[u8]>,
     cost: _cost,
 ) -> Result<(), InterpreterError> {
     match result {
         Some((cont, data_list)) => {
-            // Only what the COMM removes is refunded. A persistent receive or
-            // send stays, so it keeps the storage its first issue paid for,
-            // whichever side triggered the COMM.
-            let refund_for_consume = if !cont.persistent {
+            let triggered_consume = match legacy_trigger {
+                Some(id) => legacy_consume_id(&cont.continuation)? == id,
+                None => false,
+            };
+            let refund_for_consume = if !cont.persistent || triggered_consume {
                 storage_cost_consume(&cont.channels, &cont.patterns, &cont.continuation)
             } else {
                 Cost::create(0, "refund_for_consume")
             };
 
-            let refund_for_produces = refund_for_removing_produces(data_list, &cont.channels);
+            let refund_for_produces =
+                refund_for_removing_produces(data_list, &cont.channels, legacy_trigger);
 
             cost.charge(Cost::create(
                 -refund_for_consume.value,
@@ -328,11 +350,14 @@ fn handle_result(
 fn refund_for_removing_produces(
     data_list: &[RSpaceResult<Par, ListParWithRandom>],
     channels: &[Par],
+    legacy_trigger: Option<&[u8]>,
 ) -> Cost {
     data_list
         .iter()
         .zip(channels.iter())
-        .filter(|(data, _)| !data.persistent)
+        .filter(|(data, _)| {
+            !data.persistent || legacy_trigger == Some(data.removed_datum.random_state.as_slice())
+        })
         .map(|(data, channel)| storage_cost_produce(channel, &data.removed_datum))
         .fold(
             Cost::create(0, "refund_for_removing_produces init"),

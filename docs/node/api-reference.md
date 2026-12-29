@@ -1033,7 +1033,15 @@ curl http://localhost:40453/api/epoch/rewards
 
 #### `POST /api/estimate-cost`
 
-Estimate phlogiston cost of Rholang code without committing. Runs exploratory deploy and returns its cost and charges. Use `charges` as the deploy's `phloLimit`, with some margin: a deploy runs out of phlo when its charges exceed the limit, and refunds are settled only after evaluation. Charges vary slightly between runs, because what a search costs depends on the order in which concurrent branches run.
+The node runs an exploratory deploy without committing state. It reports net cost and total charges before refunds. Use `charges` plus a margin to set `phloLimit`. Search costs can vary with the execution order of concurrent branches.
+
+**Phlo activation**
+
+The optional configuration setting `casper.phlo-activation-height` selects the first block that defers refunds. Set the same positive integer on all validators and read-only nodes before that height. If you omit the setting, the node keeps the previous rules. Zero and negative heights cause a startup error.
+
+Below the activation height, refunds can restore the remaining budget during execution. At and above that height, the limit must cover all charges before the node applies refunds. Execution and replay use the height of the block that contains the deploy. The estimate always reports both values, even before activation.
+
+Keep the agreed height when you restart a node or add a new peer. An older binary can reject blocks that use the new rules.
 
 **Request body:**
 
@@ -1061,7 +1069,7 @@ curl -X POST http://localhost:40453/api/estimate-cost \
 | Field | Type | Description |
 |-------|------|-------------|
 | `cost` | number | Estimated phlogiston (gas) cost: what the deploy is billed |
-| `charges` | number | Phlogiston the deploy charges before its refunds settle: what its `phloLimit` must cover |
+| `charges` | number | Gross phlo charges before refunds. The limit must cover these charges from the activation height. |
 | `blockNumber` | number | Block number the estimate ran against |
 | `blockHash` | string | Block hash the estimate ran against |
 | `deployerIdentity` | string | Which identity produced the estimate: `"provided"` (the caller-supplied `deployer` key was used) or `"ephemeral"` (no `deployer` was passed, so the term ran under a process-wide random key). `"ephemeral"` may significantly underestimate the real deploy cost for identity-dependent terms |

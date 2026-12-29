@@ -825,6 +825,9 @@ impl ReplayRuntimeOps {
             Err(InterpreterError::RSpaceError(RSpaceError::UnusedCommEvent { .. }))
                 if !eval_successful =>
             {
+                if !self.runtime_ops.runtime.cost().defers_refunds() {
+                    return Ok(());
+                }
                 self.runtime_ops
                     .runtime
                     .rig(Vec::new())

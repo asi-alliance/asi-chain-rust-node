@@ -71,6 +71,7 @@ mod tests {
             },
             min_phlo_price: (0).into(),
             max_phlo_limit: 20_000_000,
+            phlo_activation_height: None,
             heartbeat_conf: HeartbeatConf {
                 enabled: false,
                 check_interval: Duration::from_secs(60),

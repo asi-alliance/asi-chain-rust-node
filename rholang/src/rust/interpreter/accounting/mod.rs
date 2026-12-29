@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use costs::Cost;
@@ -14,14 +15,11 @@ pub mod noop;
 #[allow(non_camel_case_types)]
 pub type _cost = CostManager;
 
-/// Phlo left counts only charges. Refunds are held as credits and settled
-/// after the evaluation, so whether a deploy runs out of phlo depends on the
-/// sum of its charges and not on the order in which concurrent charges and
-/// refunds arrive.
 #[derive(Clone)]
 pub struct CostManager {
     state: Arc<Mutex<Cost>>,
     credits: Arc<Mutex<i64>>,
+    defer_refunds: Arc<AtomicBool>,
     log: Arc<Mutex<VecDeque<Cost>>>,
     max_log_entries: usize,
 }
@@ -42,10 +40,20 @@ impl CostManager {
         Self {
             state: Arc::new(Mutex::new(initial_value)),
             credits: Arc::new(Mutex::new(0)),
+            defer_refunds: Arc::new(AtomicBool::new(true)),
             log: Arc::new(Mutex::new(VecDeque::with_capacity(initial_capacity))),
             max_log_entries,
         }
     }
+
+    pub(crate) fn select_block_rules(&self, activation: Option<i64>, height: i64) {
+        self.defer_refunds.store(
+            activation.is_some_and(|start| height >= start),
+            Ordering::Relaxed,
+        );
+    }
+
+    pub fn defers_refunds(&self) -> bool { self.defer_refunds.load(Ordering::Relaxed) }
 
     pub fn charge(&self, amount: Cost) -> Result<(), InterpreterError> {
         let mut current_cost = self
@@ -57,7 +65,7 @@ impl CostManager {
             return Err(InterpreterError::OutOfPhlogistonsError);
         }
 
-        if amount.value < 0 {
+        if amount.value < 0 && self.defers_refunds() {
             let mut credits = self.credits.lock().map_err(|_| {
                 InterpreterError::SetupError("Failed to lock cost credits".to_string())
             })?;
@@ -102,6 +110,27 @@ impl CostManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_height_selects_refund_rules_for_all_cost_handles() {
+        let cost = CostManager::new(Cost::create(100, "limit"));
+        let worker = cost.clone();
+        for (start, height, deferred) in [
+            (None, i64::MAX, false),
+            (Some(42), 41, false),
+            (Some(42), 42, true),
+            (Some(42), 43, true),
+            (Some(42), 1, false),
+        ] {
+            cost.select_block_rules(start, height);
+            worker.set(Cost::create(100, "limit"));
+            assert_eq!(worker.defers_refunds(), deferred);
+            worker.charge(Cost::create(70, "send")).unwrap();
+            worker.charge(Cost::create(-40, "refund")).unwrap();
+            assert_eq!(cost.credits(), if deferred { 40 } else { 0 });
+            assert_eq!(cost.charge(Cost::create(60, "receive")).is_err(), deferred);
+        }
+    }
 
     fn run(limit: i64, amounts: &[i64]) -> (bool, i64) {
         let manager = CostManager::new(Cost::create(limit, "limit"));

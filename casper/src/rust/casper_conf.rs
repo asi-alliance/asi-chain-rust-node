@@ -83,6 +83,9 @@ pub struct CasperConf {
     #[serde(rename = "max-phlo-limit")]
     pub max_phlo_limit: i64,
 
+    #[serde(rename = "phlo-activation-height", default)]
+    pub phlo_activation_height: Option<i64>,
+
     #[serde(rename = "heartbeat")]
     pub heartbeat_conf: HeartbeatConf,
 

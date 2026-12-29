@@ -2108,6 +2108,92 @@ async fn joins_should_be_replayed_correctly() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phlo_activation_uses_the_executed_height_in_play_and_replay() {
+    with_runtime_manager(|manager, genesis, block| async move {
+        let start = block.body.state.post_state_hash;
+        let deploy = construct_deploy::source_deploy_now_full(
+            "new return, c in { c!(1) | for (@x <- c) { return!(x) } }".to_string(),
+            Some(832),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let data = BlockData {
+            block_number: 41,
+            time_stamp: deploy.data.time_stamp,
+            sender: genesis.validator_pks()[0].clone(),
+            seq_num: 1,
+        };
+        let active = BlockData {
+            block_number: 42,
+            ..data.clone()
+        };
+        let scheduled = manager.clone().with_phlo_activation_height(Some(42));
+        let (old_root, old, _) = scheduled
+            .compute_state(&start, vec![deploy.clone()], vec![], data.clone(), None)
+            .await
+            .unwrap();
+        assert!(!old[0].is_failed);
+        assert_eq!(old[0].cost.cost, 712);
+
+        let mismatch = scheduled
+            .replay_compute_state(&start, old.clone(), vec![], &active, None, false)
+            .await;
+        assert!(matches!(
+            mismatch,
+            Err(CasperError::ReplayFailure(
+                ReplayFailure::ReplayStatusMismatch {
+                    initial_failed: false,
+                    replay_failed: true,
+                }
+            ))
+        ));
+
+        let (new_root, new, _) = scheduled
+            .compute_state(&start, vec![deploy.clone()], vec![], active.clone(), None)
+            .await
+            .unwrap();
+        assert!(new[0].is_failed);
+        assert_eq!(new[0].cost.cost, 832);
+
+        let mut uncached = scheduled.clone();
+        uncached.replay_cache = None;
+        for (height, records, root) in [(42, new.clone(), new_root), (41, old, old_root)] {
+            let at = BlockData {
+                block_number: height,
+                ..data.clone()
+            };
+            let replayed = uncached
+                .replay_compute_state(&start, records, vec![], &at, None, false)
+                .await
+                .unwrap();
+            assert_eq!(replayed, root);
+        }
+        let mismatch = manager
+            .replay_compute_state(&start, new, vec![], &active, None, false)
+            .await;
+        assert!(matches!(
+            mismatch,
+            Err(CasperError::ReplayFailure(
+                ReplayFailure::ReplayStatusMismatch {
+                    initial_failed: true,
+                    replay_failed: false,
+                }
+            ))
+        ));
+        let (_, disabled, _) = manager
+            .compute_state(&start, vec![deploy], vec![], active, None)
+            .await
+            .unwrap();
+        assert!(!disabled[0].is_failed);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_deploys_unused_comm_events_do_not_reach_the_block_checkpoint() {
     with_runtime_manager(
         |runtime_manager, _genesis_context, genesis_block| async move {

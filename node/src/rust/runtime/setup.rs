@@ -507,7 +507,7 @@ pub async fn setup_node_program<T: TransportLayer + Send + Sync + Clone + 'stati
         let mergeable_store = RuntimeManager::mergeable_store(&mut rnode_store_manager).await?;
 
         tracing::debug!("[Setup] Creating RuntimeManager with history...");
-        let result = RuntimeManager::create_with_history_config_and_strict_missing_leaf(
+        let (manager, history) = RuntimeManager::create_with_history_config_and_strict_missing_leaf(
             rspace_stores.with_cold_compression(conf.storage.cold_store_compression),
             mergeable_store,
             Genesis::default_mergeable_tags_arc(),
@@ -528,8 +528,14 @@ pub async fn setup_node_program<T: TransportLayer + Send + Sync + Clone + 'stati
             Arc::new(ReplayLock::with_permits(validation_width + 2)),
             conf.casper.enable_strict_missing_leaf,
         );
-        tracing::debug!("[Setup] RuntimeManager created successfully");
-        result
+        tracing::info!(
+            phlo_activation_height = ?conf.casper.phlo_activation_height,
+            "Configured deferred phlo refunds"
+        );
+        (
+            manager.with_phlo_activation_height(conf.casper.phlo_activation_height),
+            history,
+        )
     };
 
     // Populate the RootIdentityRegistry from the operator's
@@ -558,10 +564,11 @@ pub async fn setup_node_program<T: TransportLayer + Send + Sync + Clone + 'stati
                 .await
                 .map_err(|e| CasperError::Other(format!("Failed to get rspace stores: {}", e)))?
                 .with_cold_compression(conf.storage.cold_store_compression);
-            reporting_casper::rho_reporter(
+            reporting_casper::rho_reporter_with_phlo_activation(
                 &rspace_stores,
                 runtime_manager.replay_lock(),
                 rholang::rust::interpreter::external_services::ExternalServices::noop(),
+                conf.casper.phlo_activation_height,
             )
         } else {
             reporting_casper::noop()
