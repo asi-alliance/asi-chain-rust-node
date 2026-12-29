@@ -1065,7 +1065,7 @@ impl DeployService for DeployGrpcServiceV1Impl {
                             data_with_block_info,
                         ),
                     ),
-                    cost,
+                    cost: cost.cost,
                 }))
             }
             Err(e) => {
