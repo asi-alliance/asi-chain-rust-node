@@ -51,7 +51,7 @@ use crate::rust::metrics_constants::{
     RUNTIME_SPAWN_REPLAY_TIME_METRIC, RUNTIME_SPAWN_TIME_METRIC,
 };
 use crate::rust::rholang::replay_runtime::ReplayRuntimeOps;
-use crate::rust::rholang::runtime::{ConsensusParameters, RuntimeOps};
+use crate::rust::rholang::runtime::{ConsensusParameters, ExploratoryCost, RuntimeOps};
 use crate::rust::util::bounded_cache::BoundedCache;
 use crate::rust::util::proto_util;
 use crate::rust::util::rholang::interpreter_util::MAX_PARENT_MERGE_SCOPE_BLOCKS;
@@ -266,6 +266,7 @@ impl Default for ReplayLock {
 
 #[derive(Clone)]
 pub struct RuntimeManager {
+    phlo_activation_height: Option<i64>,
     pub space: RSpace<Par, BindPattern, ListParWithRandom, TaggedContinuation>,
     pub replay_space: ReplayRSpace<Par, BindPattern, ListParWithRandom, TaggedContinuation>,
     pub history_repo: RhoHistoryRepository,
@@ -425,6 +426,11 @@ pub struct MergedPreState {
 pub type ParentsPostStateCacheVal = MergedPreState;
 
 impl RuntimeManager {
+    pub fn with_phlo_activation_height(mut self, height: Option<i64>) -> Self {
+        self.phlo_activation_height = height;
+        self
+    }
+
     /// One full merge scope, so the next merge finds the indexes this one computed.
     pub const MAX_BLOCK_INDEX_CACHE_ENTRIES: usize = MAX_PARENT_MERGE_SCOPE_BLOCKS;
     const MAX_PARENTS_POST_STATE_CACHE_ENTRIES: usize = 64;
@@ -468,6 +474,8 @@ impl RuntimeManager {
     }
 
     fn replay_payload_hash(
+        &self,
+        block_number: i64,
         usr_processed: &[ProcessedDeploy],
         sys_processed: &[ProcessedSystemDeploy],
         is_genesis: bool,
@@ -480,6 +488,8 @@ impl RuntimeManager {
 
         // Fingerprint replay-relevant payload so cache keys stay safe under adversarial input.
         let mut bytes = Vec::new();
+        bytes.extend_from_slice(&block_number.to_le_bytes());
+        bytes.extend_from_slice(&self.phlo_activation_height.unwrap_or(0).to_le_bytes());
         bytes.extend_from_slice(&(usr_processed.len() as u64).to_le_bytes());
         for pd in usr_processed {
             push_len_prefixed(&mut bytes, &pd.deploy.sig);
@@ -635,7 +645,7 @@ impl RuntimeManager {
             .space
             .spawn(&Blake2b256Hash::from_bytes_prost(root))
             .map_err(InterpreterError::from)?;
-        let runtime = rho_runtime::create_rho_runtime(
+        let mut runtime = rho_runtime::create_rho_runtime(
             new_space,
             self.mergeable_tags.clone(),
             true,
@@ -643,6 +653,7 @@ impl RuntimeManager {
             self.external_services.clone(),
         )
         .await?;
+        runtime.phlo_activation_height = self.phlo_activation_height;
         self.broadcast_fs_slots(&runtime).await;
         metrics::histogram!(RUNTIME_SPAWN_TIME_METRIC, "source" => CASPER_METRICS_SOURCE)
             .record(start.elapsed().as_secs_f64());
@@ -666,7 +677,7 @@ impl RuntimeManager {
             .spawn(&spawn_root)
             .map_err(InterpreterError::from)?;
 
-        let runtime = rho_runtime::create_replay_rho_runtime(
+        let mut runtime = rho_runtime::create_replay_rho_runtime(
             new_replay_space,
             self.mergeable_tags.clone(),
             true,
@@ -674,6 +685,7 @@ impl RuntimeManager {
             self.external_services.clone(),
         )
         .await?;
+        runtime.phlo_activation_height = self.phlo_activation_height;
         self.broadcast_fs_slots(&runtime).await;
         metrics::counter!(RUNTIME_SPAWN_REPLAY_CALLS_METRIC, "source" => CASPER_METRICS_SOURCE)
             .increment(1);
@@ -759,6 +771,8 @@ impl RuntimeManager {
         let runtime = self.spawn_runtime(start_hash).await?;
         let mut runtime_ops = RuntimeOps::new(runtime);
 
+        let block_number = block_data.block_number;
+
         // Block data used for mergeable key
         let sender = block_data.sender.clone();
         let seq_num = block_data.seq_num;
@@ -805,7 +819,7 @@ impl RuntimeManager {
         if let Some(ref cache) = self.replay_cache {
             let all_logs = Self::collect_replay_logs(&usr_processed, &sys_processed);
             let replay_payload_hash =
-                Self::replay_payload_hash(&usr_processed, &sys_processed, false);
+                self.replay_payload_hash(block_number, &usr_processed, &sys_processed, false);
 
             if !all_logs.is_empty() && all_logs.len() <= replay_cache_event_log_cap {
                 let key = ReplayCacheKey::new(
@@ -864,6 +878,8 @@ impl RuntimeManager {
         }
         let mut runtime_ops = RuntimeOps::new(runtime);
 
+        let block_number = block_data.block_number;
+
         // Block data used for mergeable key
         let sender = block_data.sender.clone();
         let seq_num = block_data.seq_num;
@@ -916,7 +932,7 @@ impl RuntimeManager {
         if let Some(ref cache) = self.replay_cache {
             let all_logs = Self::collect_replay_logs(&usr_processed, &sys_processed);
             let replay_payload_hash =
-                Self::replay_payload_hash(&usr_processed, &sys_processed, false);
+                self.replay_payload_hash(block_number, &usr_processed, &sys_processed, false);
 
             if !all_logs.is_empty() && all_logs.len() <= replay_cache_event_log_cap {
                 let key = ReplayCacheKey::new(
@@ -1021,7 +1037,8 @@ impl RuntimeManager {
     ) -> Result<StateHash, CasperError> {
         let sender = block_data.sender.clone();
         let seq_num = block_data.seq_num;
-        let replay_payload_hash = Self::replay_payload_hash(&terms, &system_deploys, is_genesis);
+        let replay_payload_hash =
+            self.replay_payload_hash(block_data.block_number, &terms, &system_deploys, is_genesis);
 
         // Step 1: Check replay cache (deterministic replay delta)
         let replay_cache_key = ReplayCacheKey::new(
@@ -1237,7 +1254,7 @@ impl RuntimeManager {
         hash: &StateHash,
         deployer: Option<PublicKey>,
         parameters: Vec<DeployParameter>,
-    ) -> Result<(Vec<Par>, u64), CasperError> {
+    ) -> Result<(Vec<Par>, ExploratoryCost), CasperError> {
         let runtime = self.spawn_runtime(hash).await?;
         let mut runtime_ops = RuntimeOps::new(runtime);
         runtime_ops
@@ -1692,6 +1709,7 @@ impl RuntimeManager {
         let replay_cache_size = Self::max_replay_cache_entries();
 
         RuntimeManager {
+            phlo_activation_height: None,
             space: rspace,
             replay_space: replay_rspace,
             history_repo,

@@ -276,6 +276,7 @@ pub trait RhoRuntime: HasCost {
 pub struct RhoRuntimeImpl {
     pub reducer: Arc<DebruijnInterpreter>,
     pub cost: _cost,
+    pub phlo_activation_height: Option<i64>,
     pub block_data_ref: Arc<tokio::sync::RwLock<BlockData>>,
     pub invalid_blocks_param: InvalidBlocks,
     pub deploy_data_ref: Arc<tokio::sync::RwLock<DeployData>>,
@@ -340,6 +341,7 @@ impl RhoRuntimeImpl {
         RhoRuntimeImpl {
             reducer,
             cost,
+            phlo_activation_height: None,
             block_data_ref,
             invalid_blocks_param,
             deploy_data_ref,
@@ -692,6 +694,8 @@ impl RhoRuntime for RhoRuntimeImpl {
 
     async fn set_block_data(&self, block_data: BlockData) -> () {
         let mut lock = self.block_data_ref.write().await;
+        self.cost
+            .select_block_rules(self.phlo_activation_height, block_data.block_number);
         *lock = block_data;
     }
 

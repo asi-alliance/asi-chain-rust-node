@@ -72,6 +72,7 @@ impl ReportingCasper for NoopReportingCasper {
 
 /// Real implementation using RhoReporter
 pub struct RhoReporterCasper {
+    phlo_activation_height: Option<i64>,
     rspace_store: RSpaceStore,
     replay_lock: Arc<crate::rust::util::rholang::runtime_manager::ReplayLock>,
     external_services: rholang::rust::interpreter::external_services::ExternalServices,
@@ -105,6 +106,7 @@ impl ReportingCasper for RhoReporterCasper {
         let pre_state_hash_bytes = proto_util::pre_state_hash(block);
         let pre_state_hash = Blake2b256Hash::from_bytes_prost(&pre_state_hash_bytes);
 
+        reporting_runtime.runtime.phlo_activation_height = self.phlo_activation_height;
         let block_data = BlockData::from_block(block);
 
         Self::replay_deploys(
@@ -262,7 +264,17 @@ pub fn rho_reporter(
     replay_lock: Arc<crate::rust::util::rholang::runtime_manager::ReplayLock>,
     external_services: rholang::rust::interpreter::external_services::ExternalServices,
 ) -> Arc<dyn ReportingCasper> {
+    rho_reporter_with_phlo_activation(rspace_store, replay_lock, external_services, None)
+}
+
+pub fn rho_reporter_with_phlo_activation(
+    rspace_store: &RSpaceStore,
+    replay_lock: Arc<crate::rust::util::rholang::runtime_manager::ReplayLock>,
+    external_services: rholang::rust::interpreter::external_services::ExternalServices,
+    phlo_activation_height: Option<i64>,
+) -> Arc<dyn ReportingCasper> {
     Arc::new(RhoReporterCasper {
+        phlo_activation_height,
         rspace_store: rspace_store.clone(),
         replay_lock,
         external_services,

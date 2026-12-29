@@ -319,6 +319,15 @@ pub mod builder {
                 node_conf.casper.deploy_lifespan,
             ));
         }
+        if node_conf
+            .casper
+            .phlo_activation_height
+            .is_some_and(|height| height <= 0)
+        {
+            return Err(eyre::eyre!(
+                "casper.phlo-activation-height must be positive when configured"
+            ));
+        }
         if node_conf.casper.max_phlo_limit <= 0 {
             return Err(eyre::eyre!(
                 "casper.max-phlo-limit ({}) must be positive: a non-positive cap admits \
@@ -1150,6 +1159,13 @@ mod embedded_defaults_tests {
             builder::validate_config(&cfg).is_err(),
             "deploy-lifespan 0 must fail startup"
         );
+
+        assert_eq!(base.casper.phlo_activation_height, None);
+        for height in [-1, 0, 1, i64::MAX] {
+            let mut cfg = base.clone();
+            cfg.casper.phlo_activation_height = Some(height);
+            assert_eq!(builder::validate_config(&cfg).is_ok(), height > 0);
+        }
 
         let mut cfg = base.clone();
         cfg.casper.max_phlo_limit = 0;

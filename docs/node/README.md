@@ -252,7 +252,7 @@ Current epoch rewards from the PoS contract. Readonly only.
 
 ### `POST /api/estimate-cost`
 
-Estimate phlogiston cost of Rholang code. Takes `{"term": "..."}`, returns `{"cost": 39, ...}`. Readonly only.
+This read-only endpoint accepts `{"term": "..."}` and returns `{"cost": 39, "charges": 52, ...}`. The estimate includes net cost and gross charges. Use `charges` plus a margin for `phloLimit`. See [the activation rules](api-reference.md#post-apiestimate-cost) for `casper.phlo-activation-height`.
 
 ### `GET /api/validator/{pubkey}`
 

@@ -42,6 +42,9 @@ use rspace_plus_plus::rspace::history::Either;
 use crate::util::genesis_builder::GenesisContext;
 use crate::util::rholang::resources::with_runtime_manager;
 
+/// Covers bridge.rho's charges before its refunds settle (about 1.4M).
+const BRIDGE_PHLO_LIMIT: i64 = 2_000_000;
+
 enum SystemDeployReplayResult<A> {
     ReplaySucceeded {
         state_hash: StateHash,
@@ -2104,6 +2107,130 @@ async fn joins_should_be_replayed_correctly() {
     .unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phlo_activation_uses_the_executed_height_in_play_and_replay() {
+    with_runtime_manager(|manager, genesis, block| async move {
+        let start = block.body.state.post_state_hash;
+        let deploy = construct_deploy::source_deploy_now_full(
+            "new return, c in { c!(1) | for (@x <- c) { return!(x) } }".to_string(),
+            Some(832),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let data = BlockData {
+            block_number: 41,
+            time_stamp: deploy.data.time_stamp,
+            sender: genesis.validator_pks()[0].clone(),
+            seq_num: 1,
+        };
+        let active = BlockData {
+            block_number: 42,
+            ..data.clone()
+        };
+        let scheduled = manager.clone().with_phlo_activation_height(Some(42));
+        let (old_root, old, _) = scheduled
+            .compute_state(&start, vec![deploy.clone()], vec![], data.clone(), None)
+            .await
+            .unwrap();
+        assert!(!old[0].is_failed);
+        assert_eq!(old[0].cost.cost, 712);
+
+        let mismatch = scheduled
+            .replay_compute_state(&start, old.clone(), vec![], &active, None, false)
+            .await;
+        assert!(matches!(
+            mismatch,
+            Err(CasperError::ReplayFailure(
+                ReplayFailure::ReplayStatusMismatch {
+                    initial_failed: false,
+                    replay_failed: true,
+                }
+            ))
+        ));
+
+        let (new_root, new, _) = scheduled
+            .compute_state(&start, vec![deploy.clone()], vec![], active.clone(), None)
+            .await
+            .unwrap();
+        assert!(new[0].is_failed);
+        assert_eq!(new[0].cost.cost, 832);
+
+        let mut uncached = scheduled.clone();
+        uncached.replay_cache = None;
+        for (height, records, root) in [(42, new.clone(), new_root), (41, old, old_root)] {
+            let at = BlockData {
+                block_number: height,
+                ..data.clone()
+            };
+            let replayed = uncached
+                .replay_compute_state(&start, records, vec![], &at, None, false)
+                .await
+                .unwrap();
+            assert_eq!(replayed, root);
+        }
+        let mismatch = manager
+            .replay_compute_state(&start, new, vec![], &active, None, false)
+            .await;
+        assert!(matches!(
+            mismatch,
+            Err(CasperError::ReplayFailure(
+                ReplayFailure::ReplayStatusMismatch {
+                    initial_failed: true,
+                    replay_failed: false,
+                }
+            ))
+        ));
+        let (_, disabled, _) = manager
+            .compute_state(&start, vec![deploy], vec![], active, None)
+            .await
+            .unwrap();
+        assert!(!disabled[0].is_failed);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_deploys_unused_comm_events_do_not_reach_the_block_checkpoint() {
+    with_runtime_manager(
+        |runtime_manager, _genesis_context, genesis_block| async move {
+            let genesis_state = genesis_block.body.state.post_state_hash;
+
+            let mut play = runtime_manager.spawn_runtime(&genesis_state).await.unwrap();
+            let played = play
+                .evaluate(
+                    "new c in { c!(1) | for (_ <- c) { Nil } }",
+                    Cost::create(1_000_000, "play"),
+                    HashMap::new(),
+                    Blake2b512Random::create_from_bytes(&[0]),
+                )
+                .await
+                .unwrap();
+            assert!(played.errors.is_empty(), "{:?}", played.errors);
+            let log = play.take_event_log().await;
+
+            let mut replay = ReplayRuntimeOps::new_from_runtime(
+                runtime_manager
+                    .spawn_replay_runtime(&genesis_state, false)
+                    .await
+                    .unwrap(),
+            );
+            replay.runtime_ops.runtime.rig(log).await.unwrap();
+
+            replay
+                .check_replay_data_with_fix(false)
+                .await
+                .expect("a failed deploy may leave its recorded COMM events unconsumed");
+            replay.runtime_ops.runtime.create_checkpoint().await;
+        },
+    )
+    .await
+    .unwrap();
+}
+
 /// Reproduce ReplayCostMismatch with duplicate channel sends (bridge.rho pattern).
 ///
 /// Uses two independent RuntimeManagers sharing the same genesis RSpace scope.
@@ -2135,7 +2262,7 @@ async fn replay_on_independent_runtime_should_match_play_cost_for_duplicate_send
 
         let deploy = construct_deploy::source_deploy_now_full(
             bridge_rho.clone(),
-            None,
+            Some(BRIDGE_PHLO_LIMIT),
             None,
             None,
             None,
@@ -2243,8 +2370,15 @@ async fn cross_deploy_bridge_full_admin_flow() {
     // Step 1: Deploy bridge.rho
     tracing::info!("Step 1: Deploying bridge.rho");
     block_number += 1;
-    let deploy1 =
-        construct_deploy::source_deploy_now_full(bridge_rho, None, None, None, None, None).unwrap();
+    let deploy1 = construct_deploy::source_deploy_now_full(
+        bridge_rho,
+        Some(BRIDGE_PHLO_LIMIT),
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
 
     let (post_state_1, pd1_vec, _) = rm
         .compute_state(
@@ -2619,8 +2753,15 @@ async fn bridge_query_survives_multi_parent_merge() {
     .expect("Failed to read bridge.rho");
 
     // --- Block A: bridge deploy from genesis ---
-    let bridge_deploy =
-        construct_deploy::source_deploy_now_full(bridge_rho, None, None, None, None, None).unwrap();
+    let bridge_deploy = construct_deploy::source_deploy_now_full(
+        bridge_rho,
+        Some(BRIDGE_PHLO_LIMIT),
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
 
     let block_a_raw = block_implicits::get_random_block(
         Some(1),
@@ -2990,7 +3131,7 @@ async fn concurrent_registry_inserts_should_not_conflict() {
     // --- Block A: bridge deploy from genesis (funded deployer A) ---
     let deploy_a = construct_deploy::source_deploy_now_full(
         bridge_rho.clone(),
-        None,
+        Some(BRIDGE_PHLO_LIMIT),
         None,
         Some(key_a),
         None,
@@ -3059,9 +3200,15 @@ async fn concurrent_registry_inserts_should_not_conflict() {
         .expect("dag A");
 
     // --- Block B: second bridge deploy from genesis (sibling branch, funded deployer B) ---
-    let deploy_b =
-        construct_deploy::source_deploy_now_full(bridge_rho, None, None, Some(key_b), None, None)
-            .unwrap();
+    let deploy_b = construct_deploy::source_deploy_now_full(
+        bridge_rho,
+        Some(BRIDGE_PHLO_LIMIT),
+        None,
+        Some(key_b),
+        None,
+        None,
+    )
+    .unwrap();
 
     let block_b_raw = block_implicits::get_random_block(
         Some(1),
@@ -3769,7 +3916,7 @@ new deployId(`rho:system:deployId`) in {
     // ── Block A: bridge deployed by key_a, parent = genesis ──
     let deploy_a = construct_deploy::source_deploy_now_full(
         bridge_rho.clone(),
-        None,
+        Some(BRIDGE_PHLO_LIMIT),
         None,
         Some(key_a.clone()),
         None,
@@ -3828,7 +3975,7 @@ new deployId(`rho:system:deployId`) in {
     // ── Block B: bridge deployed by key_b, parent = genesis (sibling of A) ──
     let deploy_b = construct_deploy::source_deploy_now_full(
         bridge_rho,
-        None,
+        Some(BRIDGE_PHLO_LIMIT),
         None,
         Some(key_b.clone()),
         None,
