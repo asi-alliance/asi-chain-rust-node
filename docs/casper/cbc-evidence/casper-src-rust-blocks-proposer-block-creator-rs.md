@@ -73,3 +73,37 @@ Claim:
   }
 }
 ```
+
+
+## Claim RETRY-FRONTIER-SEARCH
+
+```json
+{
+  "artifact": {
+    "path": "casper/src/rust/blocks/proposer/block_creator.rs",
+    "commit": "e76231e82"
+  },
+  "claim": "Under stable DAG metadata, the retry frontier regressions preserve coverage and the first reachable storage error. Sharing an ordered queue reduces parent reads on the tested branches of unequal length. Reaching the checkpoint limit does not stop the search.",
+  "adapter": "rust-regression",
+  "status": "discharged",
+  "evidence": {
+    "kind": "rust-binding-tests",
+    "ref": "docs/cbc-evidence/retry-frontier-search.md"
+  },
+  "verified_at": "2026-12-30T19:14:51Z",
+  "claim_id": "RETRY-FRONTIER-SEARCH",
+  "schema": "cbc-claim/v1",
+  "verification_id": "499511c9-47e3-4c28-b1e7-19e8230d27a7",
+  "inputs": {
+    "artifact": "casper/src/rust/blocks/proposer/block_creator.rs",
+    "source_sha256": "4d5cbf420d0a11fb7903d1301df0c2bee941af516781098f25a4c718d3d4a0c5",
+    "claim": {
+      "path": "docs/claims/retry-frontier-search.md",
+      "sha256": "42c5f06db408b1a170dddee02b79acd00dcaa23b428050aedc236b6426cc5cab"
+    }
+  },
+  "evidence_files": {
+    "docs/cbc-evidence/retry-frontier-search.md": "82703bc8a26ea26e5f0ed4e8dae9b9e841c3f37b6c0c373fd57646165af8ec0a"
+  }
+}
+```
