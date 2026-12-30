@@ -1532,15 +1532,22 @@ pub(super) mod tests {
     }
 
     fn http_router(service: &DeployGrpcServiceV1Impl, decimals: u32) -> axum::Router {
+        crate::rust::web::web_api_routes::WebApiRoutes::create_router()
+            .with_state(http_state(service, decimals))
+    }
+
+    fn http_state(
+        service: &DeployGrpcServiceV1Impl,
+        decimals: u32,
+    ) -> crate::rust::web::shared_handlers::AppState {
         use shared::rust::shared::f1r3fly_events::F1r3flyEvents;
 
         use crate::rust::api::admin_web_api::AdminWebApiImpl;
         use crate::rust::web::shared_handlers::AppState;
-        use crate::rust::web::web_api_routes::WebApiRoutes;
 
         let engine = Arc::new(service.engine_cell.clone());
         let events = F1r3flyEvents::new();
-        WebApiRoutes::create_router().with_state(AppState::new(
+        AppState::new(
             Arc::new(AdminWebApiImpl::new(None, None, engine)),
             Arc::new(web_for_service(service, decimals)),
             Arc::new(service.block_report_api.clone()),
@@ -1549,7 +1556,52 @@ pub(super) mod tests {
             service.node_discovery.clone(),
             Arc::new(events.consume()),
             events.startup_buffer(),
-        ))
+        )
+    }
+
+    #[tokio::test]
+    async fn block_read_http_saturation_preserves_availability_and_finalized_reads() {
+        use axum::http::{header, Request, StatusCode};
+        use models::rust::block_implicits::get_random_block_default;
+        use tower::ServiceExt;
+
+        use crate::rust::web::web_api_routes::WebApiRoutes;
+
+        let service = service();
+        let state = http_state(&service, 18);
+        let slots = state.block_oracle_slots();
+        let app = WebApiRoutes::create_router().with_state(state);
+        let mut block = get_random_block_default();
+        block.body.state.block_number = 1;
+        block.body.deploys.clear();
+        let hash = hex::encode(&block.block_hash);
+        let get = |suffix: &str| {
+            app.clone().oneshot(
+                Request::builder()
+                    .uri(format!("/block/{hash}{suffix}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+        };
+
+        install_deploy_block(&service, &block, false, None).await;
+        let held = slots.try_acquire_many(2).unwrap();
+        for view in ["", "?view=summary"] {
+            let response = get(view).await.unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"], "observer_busy");
+        }
+        assert_eq!(get("/availability").await.unwrap().status(), StatusCode::OK);
+        drop(held);
+        assert_eq!(get("").await.unwrap().status(), StatusCode::OK);
+        let _held = slots.try_acquire_many(2).unwrap();
+        install_deploy_block(&service, &block, true, None).await;
+        assert_eq!(get("").await.unwrap().status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -1668,6 +1720,40 @@ pub(super) mod tests {
             block.body.deploys[0].deploy.sig = Default::default();
             store.put_block_message(&block).unwrap();
             probe(&app, &hash, StatusCode::INTERNAL_SERVER_ERROR).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn block_read_limits_only_live_oracle_work_and_preserves_results() {
+        use casper::rust::api::block_read::{BlockRead, BlockReadBusy};
+        use models::rust::block_implicits::get_random_block_default;
+        use tokio::sync::{oneshot, Semaphore};
+
+        let service = service();
+        let slots = Arc::new(Semaphore::new(1));
+        for finalized in [false, true] {
+            let mut block = get_random_block_default();
+            block.body.state.block_number = 1;
+            let hash = hex::encode(&block.block_hash);
+            let _fixture = install_deploy_block(&service, &block, finalized, None).await;
+            let get = || BlockAPI::get_block(&service.engine_cell, &hash);
+            let expected = get().await.unwrap();
+            let held = slots.try_acquire().unwrap();
+            let (client, connected) = oneshot::channel();
+            let result = BlockRead::scope(client, slots.clone(), get()).await;
+            drop(connected);
+            if finalized {
+                assert_eq!(result.unwrap(), expected);
+            } else {
+                assert!(result.unwrap_err().is::<BlockReadBusy>());
+            }
+            assert_eq!(get().await.unwrap(), expected);
+            drop(held);
+            let (client, connected) = oneshot::channel();
+            let result = BlockRead::scope(client, slots.clone(), get()).await;
+            drop(connected);
+            assert_eq!(result.unwrap(), expected);
+            assert_eq!(slots.available_permits(), 1);
         }
     }
 
