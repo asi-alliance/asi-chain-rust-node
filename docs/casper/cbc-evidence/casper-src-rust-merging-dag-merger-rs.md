@@ -140,3 +140,41 @@ Claim:
   "verified_at": "2026-12-02T02:07:32Z"
 }
 ```
+
+
+## Claim PR1515-REJECTED-ANCESTRY
+
+```json
+{
+  "artifact": {
+    "path": "casper/src/rust/merging/dag_merger.rs",
+    "commit": "28ade9538b5b4fb0f42965caf8ce295ef66d4f8d",
+    "commit_is_base": true,
+    "working_tree": true
+  },
+  "claim": "In the Rust fixtures, the rejection probe preserves the ordered strict-ancestry result or first error. A shallow match after a miss adds at most six metadata reads for either parent order at depths 4, 32 and 99. Duplicate parent edges count against the probe budget before queue growth.",
+  "adapter": "rust-regression",
+  "status": "discharged",
+  "evidence": {
+    "kind": "rust-binding-tests",
+    "ref": "docs/cbc-evidence/rejected-ancestry.md",
+    "detail": "On this backport, the locked offline Cargo test filter merging:: passed 61 unit and 36 integration tests. Three performance benchmarks were ignored. The ordered result, missing-parent, pinned-chain, shallow-match and duplicate-edge checks passed. This result covers the Rust fixtures only. It does not record maintainer acceptance."
+  },
+  "waiver": null,
+  "verified_at": "2026-12-28T14:43:01Z",
+  "claim_id": "PR1515-REJECTED-ANCESTRY",
+  "schema": "cbc-claim/v1",
+  "verification_id": "481b0be8-3c29-4804-85cd-2e0a2ee74196",
+  "inputs": {
+    "artifact": "casper/src/rust/merging/dag_merger.rs",
+    "source_sha256": "af5e1452812689aa34610f82710d9deb7e96cb8c0f3c9cb2e32e3da5f6368a11",
+    "claim": {
+      "path": "docs/claims/rejected-ancestry.md",
+      "sha256": "8ba12680c65378c347ec824a7374df025645a3b10ba671562bb90ff5c90c6881"
+    }
+  },
+  "evidence_files": {
+    "docs/cbc-evidence/rejected-ancestry.md": "adbbb8696be29d611868b28963b128e77e26debf882cae82ec1f51df71790315"
+  }
+}
+```

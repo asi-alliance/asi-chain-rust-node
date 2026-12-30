@@ -17,6 +17,7 @@ use casper::rust::api::block_api::{
     NoNewDeploysError, ProposeReadOnlyError, ProposeRefusal, ProposeRefusedError, PrunedStateError,
     ValidatorNotBondedError,
 };
+use casper::rust::api::block_read::{BlockRead, BlockReadBusy};
 use casper::rust::api::block_report_api::BlockReportAPI;
 use casper::rust::casper::DeployError;
 use casper::rust::errors::CasperError;
@@ -37,9 +38,12 @@ use crate::rust::api::web_api::{
 };
 use crate::rust::api::{DeployIngressBusy, DeployRequestLimiter, DeployRequestPermit};
 
+const BLOCK_ORACLE_LIMIT: usize = 2;
+
 #[derive(Clone)]
 pub struct AppState {
     deploy_limiter: DeployRequestLimiter,
+    block_oracle_slots: Arc<tokio::sync::Semaphore>,
     pub admin_web_api: Arc<dyn AdminWebApi + Send + Sync + 'static>,
     pub web_api: Arc<dyn WebApi + Send + Sync + 'static>,
     pub block_report_api: Arc<BlockReportAPI>,
@@ -63,6 +67,7 @@ impl AppState {
     ) -> Self {
         Self {
             deploy_limiter: DeployRequestLimiter::default(),
+            block_oracle_slots: Arc::new(tokio::sync::Semaphore::new(BLOCK_ORACLE_LIMIT)),
             admin_web_api,
             web_api,
             block_report_api,
@@ -72,6 +77,11 @@ impl AppState {
             event_stream: event_consumer,
             startup_events,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn block_oracle_slots(&self) -> Arc<tokio::sync::Semaphore> {
+        self.block_oracle_slots.clone()
     }
 
     pub(crate) fn with_deploy_limiter(mut self, limiter: DeployRequestLimiter) -> Self {
@@ -205,6 +215,18 @@ impl IntoResponse for AppError {
         )
             .into_response();
 
+        if self.0.chain().any(|cause| {
+            matches!(
+                cause.downcast_ref::<DeployError>(),
+                Some(DeployError::PhloLimitAboveCap { .. })
+            )
+        }) {
+            response.headers_mut().insert(
+                "x-deploy-refusal",
+                HeaderValue::from_static("phlo_limit_above_cap"),
+            );
+        }
+
         if let Some(secs) = retry_after {
             response
                 .headers_mut()
@@ -238,6 +260,9 @@ fn render_pruned_state(err: &eyre::Error) -> Option<Response> {
 /// variant rather than recomputed from the rendered message, so the header and
 /// the body cannot disagree.
 fn retry_after_secs(err: &eyre::Error) -> Option<u64> {
+    if err.is::<BlockReadBusy>() {
+        return Some(1);
+    }
     match ExploratoryDeployRejection::classify(err) {
         Some(ExploratoryDeployRejection::Busy { retry_after_secs }) => Some(retry_after_secs),
         Some(ExploratoryDeployRejection::Timeout { .. }) | None => None,
@@ -350,6 +375,13 @@ where
 }
 
 fn classify_error(err: &eyre::Error) -> (StatusCode, &'static str, String) {
+    if let Some(busy) = err.downcast_ref::<BlockReadBusy>() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "observer_busy",
+            busy.to_string(),
+        );
+    }
     for cause in err.chain() {
         if let Some(rejection) = ExploratoryDeployRejection::from_cause(cause) {
             let (status, kind) = match rejection {
@@ -375,6 +407,9 @@ fn classify_error(err: &eyre::Error) -> (StatusCode, &'static str, String) {
             }
             Some(DeployError::DuplicateDeploy(_)) => {
                 return (StatusCode::CONFLICT, "duplicate_deploy", cause.to_string());
+            }
+            Some(DeployError::Evicted) => {
+                return (StatusCode::GONE, "deploy_evicted", cause.to_string());
             }
             Some(DeployError::SeedReuse(_)) => {
                 return (StatusCode::CONFLICT, "seed_reuse", cause.to_string());
@@ -731,12 +766,23 @@ pub async fn status_handler(State(app_state): State<AppState>) -> Response {
 )]
 pub async fn deploy_handler(
     State(app_state): State<AppState>,
+    headers: axum::http::HeaderMap,
     DeployJson(request, permit): DeployJson,
 ) -> Response {
+    let owner = match headers.get("x-queue-admission") {
+        Some(value) => {
+            let mut proof = [0; 32];
+            if hex::decode_to_slice(value.as_bytes(), &mut proof).is_err() {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            Some(proof)
+        }
+        None => None,
+    };
     let web_api = app_state.web_api.clone();
     match offload(move || async move {
         let _permit = permit;
-        web_api.deploy(request).await
+        web_api.deploy(request, owner).await
     })
     .await
     {
@@ -862,7 +908,7 @@ pub async fn get_blocks_handler(
         (status = 404, description = "No block matches the given hash or prefix (`block_not_found`)", body = ApiErrorResponse),
         (status = 410, description = "Block known to DAG but body deleted by retention sweep at or below `prune_floor` (`block_pruned`); consult an archive", body = ApiErrorResponse),
         (status = 500, description = "Node-side failure (`runtime_error`, `history_error`)", body = ApiErrorResponse),
-        (status = 503, description = "Block known to DAG but body missing with `block_height > prune_floor` (`block_unavailable`); retry may succeed", body = ApiErrorResponse),
+        (status = 503, description = "Body missing above `prune_floor` (`block_unavailable`) or fault tolerance query capacity occupied (`observer_busy` with `Retry-After`). For body presence alone, use `/block/{hash}/availability` with a full hash.", body = ApiErrorResponse),
     ),
     tag = "Blocks"
 )]
@@ -876,7 +922,15 @@ pub async fn get_block_handler(
         _ => ViewMode::Full,
     };
     let web_api = app_state.web_api.clone();
-    match offload(move || async move { web_api.get_block(hash, view).await }).await {
+    let slots = app_state.block_oracle_slots.clone();
+    let (client, connected) = tokio::sync::oneshot::channel::<()>();
+    let result = offload(move || async move {
+        eyre::ensure!(!client.is_closed(), "Block read cancelled before dispatch");
+        BlockRead::scope(client, slots, web_api.get_block(hash, view)).await
+    })
+    .await;
+    drop(connected);
+    match result {
         Ok(response) => Json(response).into_response(),
         Err(e) => AppError(e).into_response(),
     }

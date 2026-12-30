@@ -91,7 +91,7 @@ pub trait WebApi {
     async fn prepare_deploy(&self, request: Option<PrepareRequest>) -> Result<PrepareResponse>;
 
     /// Deploy a contract
-    async fn deploy(&self, request: DeployRequest) -> Result<String>;
+    async fn deploy(&self, request: DeployRequest, owner: Option<[u8; 32]>) -> Result<String>;
 
     /// Get data at a par (parallel expression)
     async fn get_data_at_par(
@@ -104,6 +104,8 @@ pub trait WebApi {
 
     /// Get a specific block by hash
     async fn get_block(&self, hash: String, view: ViewMode) -> Result<BlockInfoSerde>;
+
+    async fn check_block_availability(&self, hash: String) -> Result<()>;
 
     /// Get blocks with specified depth
     async fn get_blocks(&self, depth: i32, view: ViewMode) -> Result<Vec<BlockInfoSerde>>;
@@ -271,6 +273,11 @@ fn deploy_state_json_label(
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static TRANSFER_ENRICHMENT_CALLS: std::cell::Cell<usize>;
+}
+
 /// Web API implementation
 pub struct WebApiImpl {
     api_max_blocks_limit: i32,
@@ -371,6 +378,8 @@ impl WebApiImpl {
     /// with another replay, pruned pre-state, or a store failure — gives `None`,
     /// which omits the field rather than claiming the deploy had no transfers.
     async fn enrich_transfers(&self, serde: &mut BlockInfoSerde, block_hash_hex: String) {
+        #[cfg(test)]
+        let _ = TRANSFER_ENRICHMENT_CALLS.try_with(|calls| calls.set(calls.get() + 1));
         let deploys = match serde.deploys.as_mut() {
             Some(deploys) => deploys,
             None => return,
@@ -565,7 +574,7 @@ impl WebApi for WebApiImpl {
         Ok(PrepareResponse { names, seq_number })
     }
 
-    async fn deploy(&self, request: DeployRequest) -> Result<String> {
+    async fn deploy(&self, request: DeployRequest, owner: Option<[u8; 32]>) -> Result<String> {
         let signed_deploy = request.to_signed().map_err(|error| {
             eyre::Report::new(DeployValidationError {
                 message: error.to_string(),
@@ -579,6 +588,7 @@ impl WebApi for WebApiImpl {
             &self.trigger_propose_f,
             self.is_node_read_only,
             &self.shard_id,
+            owner,
         )
         .await
     }
@@ -622,6 +632,10 @@ impl WebApi for WebApiImpl {
         let block_hash = serde.block_info.block_hash.clone();
         self.enrich_transfers(&mut serde, block_hash).await;
         Ok(serde)
+    }
+
+    async fn check_block_availability(&self, hash: String) -> Result<()> {
+        BlockAPI::check_block_availability(&self.engine_cell, &hash).await
     }
 
     async fn get_blocks(&self, depth: i32, view: ViewMode) -> Result<Vec<BlockInfoSerde>> {

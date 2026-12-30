@@ -30,6 +30,7 @@ use rspace_plus_plus::rspace::trace::event::{Event as RspaceEvent, IOEvent};
 use shared::rust::store::key_value_store::KvStoreError;
 use shared::rust::ByteString;
 
+use crate::rust::api::block_read::BlockRead;
 use crate::rust::api::deploy_finalization_status::{self, DeployFinalizationState};
 use crate::rust::blocks::proposer::propose_result::{
     CheckProposeConstraintsFailure, ProposeFailure, ProposeResult, ProposeStatus,
@@ -859,13 +860,15 @@ impl BlockAPI {
         trigger_propose: &Option<Arc<ProposeFunction>>,
         is_node_read_only: bool,
         shard_id: &str,
+        owner: Option<[u8; 32]>,
     ) -> ApiErr<String> {
         async fn casper_deploy(
             casper: Arc<dyn MultiParentCasper + Send + Sync>,
             deploy_data: Signed<DeployData>,
+            owner: Option<[u8; 32]>,
             trigger_propose: &Option<Arc<ProposeFunction>>,
         ) -> ApiErr<String> {
-            let deploy_id = match casper.deploy(deploy_data)? {
+            let deploy_id = match casper.deploy(deploy_data, owner)? {
                 Either::Left(err) => return Err(err.into()),
                 Either::Right(deploy_id) => deploy_id,
             };
@@ -1063,7 +1066,7 @@ impl BlockAPI {
                     crate::rust::casper::DeployError::InvalidFreshness,
                 ));
             }
-            casper_deploy(casper, d, trigger_propose).await
+            casper_deploy(casper, d, owner, trigger_propose).await
         } else {
             log_warn(&log_error_message)
         }
@@ -1306,7 +1309,7 @@ impl BlockAPI {
             .get(tip_hash)?
             .ok_or_else(|| eyre::eyre!("Main chain head is unavailable"))?;
         let main_chain =
-            proto_util::get_main_chain_until_depth(casper.block_store(), tip, Vec::new(), depth)?;
+            proto_util::get_main_chain_until_depth(casper.block_store(), &dag, tip, depth)?;
         Ok((dag, main_chain))
     }
 
@@ -1913,6 +1916,22 @@ impl BlockAPI {
         }
     }
 
+    pub async fn check_block_availability(engine_cell: &EngineCell, hash: &str) -> ApiErr<()> {
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(InvalidHashError("Expected a 64-character hex block hash".into()).into());
+        }
+        let eng = engine_cell.get().await;
+        let casper = eng
+            .with_casper()
+            .ok_or_else(|| eyre::eyre!("Casper instance is not available yet"))?;
+        let block = Self::get_block_message(casper.as_ref(), hash).await?;
+        eyre::ensure!(
+            hex::encode(&block.block_hash).eq_ignore_ascii_case(hash),
+            "Stored block hash does not match the requested hash"
+        );
+        Ok(())
+    }
+
     async fn get_block_message(casper: &dyn MultiParentCasper, hash: &str) -> ApiErr<BlockMessage> {
         if hash.len() < 6 {
             return Err(eyre::Report::new(InvalidHashError(format!(
@@ -2100,11 +2119,18 @@ impl BlockAPI {
     ) -> ApiErr<f32> {
         #[cfg(feature = "test-utils")]
         let _ = FAULT_TOLERANCE_CALLS.try_with(|calls| calls.set(calls.get() + 1));
-        let safety_oracle = CliqueOracleImpl;
-        match safety_oracle
-            .normalized_fault_tolerance(dag, block_hash)
-            .await
-        {
+        let result = if let Some(read) = BlockRead::current() {
+            use crate::rust::safety::clique_oracle::CliqueOracle;
+
+            let _permit = read.enter()?;
+            let latest = dag.latest_message_hashes().into_iter().collect();
+            CliqueOracle::ft_witnessed_metered(read.as_ref(), block_hash, dag, &latest).await
+        } else {
+            CliqueOracleImpl
+                .normalized_fault_tolerance(dag, block_hash)
+                .await
+        };
+        match result {
             Ok(ft) => Ok(ft),
             Err(KvStoreError::MissingBlock { hash, .. }) => {
                 tracing::debug!(
