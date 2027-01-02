@@ -1541,7 +1541,8 @@ async fn run_truncated_restore(
     use models::casper::BlockRequestProto;
     use models::rust::block_implicits::get_random_block;
     use models::rust::casper::protocol::casper_message::{
-        ApprovedBlockCandidate, BlockPrunedResponse, Bond, FloorCacheResponse, Justification,
+        ApprovedBlockCandidate, BlockPrunedResponse, Bond, FloorCacheEntry, FloorCacheResponse,
+        Justification,
     };
     use rspace_plus_plus::rspace::shared::in_mem_store_manager::InMemoryStoreManager;
 
@@ -1683,6 +1684,12 @@ async fn run_truncated_restore(
             "restore must request genesis before the bond"
         );
         assert!(dag_storage.last_finalized_block().is_none());
+        let reply = |response| {
+            engine.handle(
+                fixture.local.clone(),
+                CasperMessage::FloorCacheResponse(response),
+            )
+        };
         let mut requests = 1;
         if bond_at == Some(9_999) {
             fixture
@@ -1691,39 +1698,49 @@ async fn run_truncated_restore(
                 .set_once(genesis_hash.clone())
                 .unwrap();
             respond_with_floor_cache(&engine, stranger(), genesis_hash.clone()).await;
-            respond_with_floor_cache(&engine, fixture.local.clone(), Bytes::from(vec![0x11; 32]))
-                .await;
-            requests += 1;
-            wait_for_floor_cache_requests(fixture, requests).await;
             let mut corrupt = fixture.genesis.clone();
             corrupt.body.state.post_state_hash = Bytes::from(vec![0xfe; 32]);
-            engine
-                .handle(
-                    fixture.local.clone(),
-                    CasperMessage::FloorCacheResponse(FloorCacheResponse {
-                        entries: vec![],
-                        genesis_hash: genesis_hash.clone(),
-                        genesis_block: Some(corrupt),
-                    }),
-                )
+            let capture = shared::rust::tracing_init::EventCapture::new();
+            let _guard = capture.install();
+            for (hash, block) in [
+                (Bytes::from(vec![0x11; 32]), None),
+                (Bytes::from(vec![0xaa; 31]), None),
+                (genesis_hash.clone(), Some(parent.clone())),
+                (genesis_hash.clone(), Some(corrupt)),
+            ] {
+                reply(FloorCacheResponse {
+                    entries: vec![],
+                    genesis_hash: hash,
+                    genesis_block: block,
+                })
                 .await
                 .unwrap();
-            requests += 1;
-            wait_for_floor_cache_requests(fixture, requests).await;
-            assert!(dag_storage.genesis_hash().unwrap().is_none());
-            assert!(dag_storage.last_finalized_block().is_none());
+                requests += 1;
+                wait_for_floor_cache_requests(fixture, requests).await;
+                assert!(dag_storage.genesis_hash().unwrap().is_none());
+                assert!(dag_storage.last_finalized_block().is_none());
+            }
+            assert_eq!(capture.with_message("invalid genesis hash length").len(), 1);
+            assert_eq!(capture.with_message("nonzero genesis height").len(), 1);
         }
-        engine
-            .handle(
-                fixture.local.clone(),
-                CasperMessage::FloorCacheResponse(FloorCacheResponse {
-                    entries: vec![],
-                    genesis_hash: genesis_hash.clone(),
-                    genesis_block: (bond_at == Some(9_999)).then(|| fixture.genesis.clone()),
-                }),
-            )
-            .await
-            .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(10)).await;
+        requests += 1;
+        wait_for_floor_cache_requests(fixture, requests).await;
+        let entry = |block: &BlockMessage| FloorCacheEntry {
+            block_hash: block.block_hash.clone(),
+            floor_hash: parent.block_hash.clone(),
+            frontier_hash: parent.block_hash.clone(),
+        };
+        let preflight = FloorCacheResponse {
+            entries: (bond_at == Some(9_999))
+                .then(|| entry(&anchor))
+                .into_iter()
+                .collect(),
+            genesis_hash: genesis_hash.clone(),
+            genesis_block: (bond_at == Some(9_999)).then(|| fixture.genesis.clone()),
+        };
+        reply(preflight.clone()).await.unwrap();
         wait_for_floor_cache_requests(fixture, requests + 1).await;
         let dag = dag_storage.get_representation().unwrap();
         assert!(dag.contains(&anchor.block_hash).unwrap());
@@ -1734,7 +1751,40 @@ async fn run_truncated_restore(
             dag.latest_message_hash(&newcomer),
             Some(genesis_hash.clone())
         );
-        assert_eq!(dag_storage.genesis_hash().unwrap(), Some(genesis_hash));
+        assert_eq!(
+            dag_storage.genesis_hash().unwrap(),
+            Some(genesis_hash.clone())
+        );
+        assert_eq!(dag.get_cached_floor(&parent.block_hash).unwrap(), None);
+        reply(preflight).await.unwrap();
+        reply(FloorCacheResponse {
+            entries: vec![entry(&anchor), entry(&parent)],
+            genesis_hash,
+            genesis_block: None,
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while dag
+                .get_cached_frontier(&parent.block_hash)
+                .unwrap()
+                .is_none()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a delayed genesis response must not complete the window request");
+        assert_eq!(
+            dag.get_cached_floor(&parent.block_hash).unwrap(),
+            Some(parent.block_hash.clone())
+        );
+        assert_eq!(
+            dag.get_cached_frontier(&parent.block_hash).unwrap(),
+            Some(parent.block_hash.clone())
+        );
+        assert_eq!(floor_cache_requests(fixture), requests + 1);
+        tokio::time::resume();
         restore.abort();
         return (true, false);
     }
@@ -1762,7 +1812,7 @@ async fn run_truncated_restore(
     (reached_floor_cache, restarted)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn restore_seeds_a_silent_bond_before_the_first_dag_insert() {
     crate::init_logger();
     for height in [9_999, 10_000] {
