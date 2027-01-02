@@ -715,11 +715,19 @@ where
         if *root == RadixHistory::empty_root_node_hash() {
             return Ok(true);
         }
-        Ok(self.root_recorded(root)? &&
-            self.history_kv_store
-                .get_one(&root.bytes())
-                .map_err(HistoryError::from)?
-                .is_some())
+        if !self.root_recorded(root)? || self.history_kv_store.get_one(&root.bytes())?.is_none() {
+            return Ok(false);
+        }
+        let missing = self.prune_guard.missing_descendants(root);
+        for ptr in &missing {
+            if self.history_kv_store.get_one(&ptr.bytes())?.is_none() {
+                return Ok(false);
+            }
+        }
+        if !missing.is_empty() {
+            self.prune_guard.restored(root, &missing);
+        }
+        Ok(true)
     }
 
     fn root_recorded(&self, root: &Blake2b256Hash) -> Result<bool, HistoryError> {

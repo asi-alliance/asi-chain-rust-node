@@ -158,6 +158,7 @@ impl Pinned {
 pub struct PruneGuard {
     rw: RwLock<()>,
     pinned: Mutex<Pinned>,
+    missing: Mutex<VecDeque<(Blake2b256Hash, Blake2b256Hash)>>,
     /// Monotonic pass counter. `begin_pass` increments it and returns the
     /// new value; `pin` stamps the current value onto new pins. Writes to
     /// this counter happen under `pinned`'s Mutex so a `pin` and a
@@ -182,8 +183,35 @@ impl PruneGuard {
         Self {
             rw: RwLock::new(()),
             pinned: Mutex::new(Pinned::new()),
+            missing: Mutex::new(VecDeque::new()),
             generation: AtomicU64::new(INITIAL_GENERATION),
         }
+    }
+
+    pub(crate) fn note_missing(&self, root: &Blake2b256Hash, ptr: Blake2b256Hash) {
+        let mut missing = self.missing.lock().unwrap_or_else(PoisonError::into_inner);
+        missing.retain(|(r, p)| r != root || p != &ptr);
+        if missing.len() == PINNED_ROOTS_CAP {
+            missing.pop_front();
+        }
+        missing.push_back((root.clone(), ptr));
+    }
+
+    pub(crate) fn missing_descendants(&self, root: &Blake2b256Hash) -> Vec<Blake2b256Hash> {
+        self.missing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(r, _)| r == root)
+            .map(|(_, ptr)| ptr.clone())
+            .collect()
+    }
+
+    pub(crate) fn restored(&self, root: &Blake2b256Hash, checked: &[Blake2b256Hash]) {
+        self.missing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(r, p)| r != root || !checked.contains(p));
     }
 
     /// Record a root so the sweep retains its subtree even if the DAG walk
@@ -268,6 +296,21 @@ mod tests {
     use super::*;
 
     fn h(b: u8) -> Blake2b256Hash { Blake2b256Hash::from_bytes(vec![b; 32]) }
+
+    #[test]
+    fn a_repair_clears_only_the_checked_descendants_of_its_root() {
+        let guard = PruneGuard::new();
+        guard.note_missing(&h(1), h(3));
+        guard.note_missing(&h(1), h(3));
+        guard.note_missing(&h(2), h(3));
+        let checked = guard.missing_descendants(&h(1));
+        assert_eq!(checked, vec![h(3)]);
+        guard.note_missing(&h(1), h(4));
+        guard.restored(&h(1), &checked);
+        assert_eq!(guard.missing_descendants(&h(1)), vec![h(4)]);
+        assert_eq!(guard.missing_descendants(&h(2)), vec![h(3)]);
+        assert!(guard.pinned_snapshot().is_empty());
+    }
 
     #[test]
     fn pin_deduplicates() {
