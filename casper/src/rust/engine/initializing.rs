@@ -159,6 +159,61 @@ fn install_slot<V>(slot: &Arc<Mutex<Option<V>>>, value: V, name: &str) -> Result
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum FloorCacheTarget<'a> {
+    Genesis,
+    Window {
+        dag: &'a KeyValueDagRepresentation,
+        min: i64,
+        max: i64,
+    },
+}
+
+struct FloorCacheReceiver {
+    responses: mpsc::Receiver<FloorCacheResponse>,
+    pending_genesis: u32,
+}
+
+impl FloorCacheReceiver {
+    fn channel() -> (mpsc::Sender<FloorCacheResponse>, Self) {
+        let (tx, responses) = mpsc::channel(FLOOR_CACHE_CHANNEL_CAPACITY);
+        (tx, Self {
+            responses,
+            pending_genesis: 0,
+        })
+    }
+
+    async fn recv(
+        &mut self,
+        anchor: &BlockHash,
+        solicited: &HashSet<BlockHash>,
+        timeout: Duration,
+    ) -> Result<Option<FloorCacheResponse>, tokio::time::error::Elapsed> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut fallback = None;
+        loop {
+            let response = match tokio::time::timeout_at(deadline, self.responses.recv()).await {
+                Ok(Some(response)) => response,
+                result => return fallback.map_or(result, |response| Ok(Some(response))),
+            };
+            if self.pending_genesis == 0
+                || (solicited.len() == 1 && solicited.contains(anchor))
+                || response
+                    .entries
+                    .iter()
+                    .any(|entry| entry.block_hash != *anchor)
+            {
+                return Ok(Some(response));
+            }
+
+            self.pending_genesis -= 1;
+            if response.entries.is_empty() || solicited.contains(anchor) {
+                fallback = Some(response);
+            }
+        }
+    }
+}
+
 /// Scala equivalent: `class Initializing[F[_]](...) extends Engine[F]`
 ///
 /// Initializing engine makes sure node receives Approved State and transitions to Running after
@@ -213,7 +268,7 @@ pub struct Initializing<T: TransportLayer + Send + Sync + Clone + 'static> {
     /// Routes incoming `FloorCacheResponse`s to `request_floor_cache`. Created
     /// internally; both halves live here like the other sync channels.
     floor_cache_tx: Arc<Mutex<Option<mpsc::Sender<FloorCacheResponse>>>>,
-    floor_cache_rx: Arc<Mutex<Option<mpsc::Receiver<FloorCacheResponse>>>>,
+    floor_cache_rx: Arc<Mutex<Option<FloorCacheReceiver>>>,
     block_pruned_tx: Arc<Mutex<Option<mpsc::Sender<BlockPrunedResponse>>>>,
     block_pruned_rx: Arc<Mutex<Option<mpsc::Receiver<BlockPrunedResponse>>>>,
     /// Observer / validator's own stored approved block at launch. Present on
@@ -365,6 +420,14 @@ struct RestoreRetries {
     highest_pruned_checkpoint: Option<i64>,
 }
 
+fn record_genesis_refusal() {
+    metrics::counter!(
+        crate::rust::metrics_constants::RESTORE_GENESIS_REFUSED_METRIC,
+        "source" => CASPER_METRICS_SOURCE
+    )
+    .increment(1);
+}
+
 /// Land the shipped genesis block on a truncated node: verified against the
 /// learned register (claimed hash equals the register AND the content
 /// re-hashes to it), then stored and inserted finalized. Holding genesis
@@ -380,20 +443,13 @@ fn receive_shipped_genesis(
     learned_genesis_hash: &BlockHash,
     genesis_block: BlockMessage,
 ) -> Result<bool, CasperError> {
-    let refuse = || {
-        metrics::counter!(
-            crate::rust::metrics_constants::RESTORE_GENESIS_REFUSED_METRIC,
-            "source" => crate::rust::metrics_constants::CASPER_METRICS_SOURCE
-        )
-        .increment(1);
-    };
     if genesis_block.block_hash != *learned_genesis_hash {
         tracing::warn!(
             claimed = %PrettyPrinter::build_string_bytes(&genesis_block.block_hash),
             learned = %PrettyPrinter::build_string_bytes(learned_genesis_hash),
             "shipped genesis claims a different hash than the learned register; refusing"
         );
-        refuse();
+        record_genesis_refusal();
         return Ok(false);
     }
     let computed = proto_util::hash_block(&genesis_block);
@@ -403,7 +459,7 @@ fn receive_shipped_genesis(
             learned = %PrettyPrinter::build_string_bytes(learned_genesis_hash),
             "shipped genesis content does not re-hash to the learned register; refusing"
         );
-        refuse();
+        record_genesis_refusal();
         return Ok(false);
     }
     block_store.put_block_message(&genesis_block)?;
@@ -449,8 +505,7 @@ impl<T: TransportLayer + Send + Sync + Clone> Initializing<T> {
         state_items_tx: Option<mpsc::Sender<StoreItemsMessage>>,
         stored_approved_block: Option<ApprovedBlock>,
     ) -> Self {
-        let (floor_cache_tx, floor_cache_rx) =
-            mpsc::channel::<FloorCacheResponse>(FLOOR_CACHE_CHANNEL_CAPACITY);
+        let (floor_cache_tx, floor_cache_rx) = FloorCacheReceiver::channel();
         let (block_pruned_tx, block_pruned_rx) =
             mpsc::channel::<BlockPrunedResponse>(BLOCK_PRUNED_CHANNEL_CAPACITY);
         let state = Self {
@@ -1091,8 +1146,7 @@ impl<T: TransportLayer + Send + Sync + Clone> Initializing<T> {
 
         let (block_tx, block_rx) = mpsc::channel::<BlockMessage>(SYNC_CHANNEL_CAPACITY);
         let (tuple_tx, tuple_rx) = mpsc::channel::<StoreItemsMessage>(SYNC_CHANNEL_CAPACITY);
-        let (floor_cache_tx, floor_cache_rx) =
-            mpsc::channel::<FloorCacheResponse>(FLOOR_CACHE_CHANNEL_CAPACITY);
+        let (floor_cache_tx, floor_cache_rx) = FloorCacheReceiver::channel();
 
         install_slot(&self.block_message_tx, block_tx, "block_message_tx")?;
         install_slot(&self.block_message_rx, block_rx, "block_message_rx")?;
@@ -1293,6 +1347,10 @@ impl<T: TransportLayer + Send + Sync + Clone> Initializing<T> {
                 "LFS block download did not store the approved anchor".to_string(),
             )
         })?;
+        if start_block_number > 0 {
+            self.prepare_restore_genesis(approved_block, st.height_map.get(&0))
+                .await?;
+        }
         self.block_dag_storage.insert(
             &stored_anchor,
             block_storage::rust::dag::block_dag_key_value_storage::InsertMode::Approved,
@@ -1463,6 +1521,94 @@ impl<T: TransportLayer + Send + Sync + Clone> Initializing<T> {
 
     fn validate_block(&self, block: &BlockMessage) -> bool { Validate::historical_block(block) }
 
+    async fn prepare_restore_genesis(
+        &self,
+        anchor: &ApprovedBlock,
+        downloaded: Option<&HashSet<BlockHash>>,
+    ) -> Result<(), CasperError> {
+        let dag = &self.block_dag_storage;
+        let identity = &self.rp_conf_ask.chain_id;
+        let held = dag.genesis_hash()?;
+        if let Some(genesis) = &held {
+            publish_chain_identity(Ok(Some(genesis.clone())), identity)?;
+        }
+        if let Some(hashes) = downloaded {
+            let hash = hashes
+                .iter()
+                .next()
+                .filter(|_| hashes.len() == 1)
+                .ok_or_else(|| {
+                    CasperError::RuntimeError(
+                        "Expected one genesis in the restore window".to_string(),
+                    )
+                })?;
+            let genesis = self.block_store.get(hash)?.ok_or_else(|| {
+                CasperError::BlockNotHeld(
+                    hash.clone(),
+                    MissingBlockContext::new("restored genesis"),
+                )
+            })?;
+            if proto_util::block_number(&genesis) != 0
+                || genesis.block_hash != *hash
+                || !self.validate_block(&genesis)
+            {
+                return Err(CasperError::RuntimeError(
+                    "Invalid restored genesis".to_string(),
+                ));
+            }
+            publish_chain_identity(Ok(Some(hash.clone())), identity)?;
+            dag.record_genesis_hash(hash.clone())?;
+        } else if held.is_none() {
+            self.fetch_floor_cache(anchor, FloorCacheTarget::Genesis)
+                .await?;
+            establish_chain_identity(dag, identity)?;
+        }
+        Ok(())
+    }
+
+    fn valid_bootstrap_genesis_hash(&self, hash: &BlockHash, attempt: u32) -> bool {
+        if hash.len() != models::rust::block_hash::LENGTH {
+            tracing::warn!(
+                attempt,
+                actual = hash.len(),
+                expected = models::rust::block_hash::LENGTH,
+                "bootstrap supplied an invalid genesis hash length"
+            );
+            record_genesis_refusal();
+            return false;
+        }
+        if let Some(adopted) = self.rp_conf_ask.chain_id.get() {
+            if hash != adopted {
+                tracing::warn!(
+                    attempt,
+                    shipped = %PrettyPrinter::build_string_bytes(hash),
+                    adopted = %PrettyPrinter::build_string_bytes(adopted),
+                    "floor-cache response names a genesis hash other than this \
+                     node's chain identity; ignoring it"
+                );
+                return false;
+            }
+        }
+        true
+    }
+
+    fn accept_bootstrap_genesis(&self, response: FloorCacheResponse) -> Result<bool, CasperError> {
+        let hash = response.genesis_hash;
+        if let Some(block) = response.genesis_block {
+            let height = proto_util::block_number(&block);
+            if height != 0 {
+                tracing::warn!(height, "bootstrap supplied a nonzero genesis height");
+                record_genesis_refusal();
+                return Ok(false);
+            }
+            if !receive_shipped_genesis(&self.block_dag_storage, &self.block_store, &hash, block)? {
+                return Ok(false);
+            }
+        }
+        self.block_dag_storage.record_genesis_hash(hash)?;
+        Ok(true)
+    }
+
     /// Receive finality for the restored window instead of re-deriving it.
     ///
     /// `floor_of_block` recurses until a CACHED floor or genesis, and a
@@ -1484,26 +1630,45 @@ impl<T: TransportLayer + Send + Sync + Clone> Initializing<T> {
         restored_min: i64,
         restored_max: i64,
     ) -> Result<(), CasperError> {
-        const ATTEMPTS: u32 = 30;
-        const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
-
         // A genesis-anchored restore holds a parentless root, so every floor
         // derivation terminates locally — the same discriminator guard_deferral
         // and the settled door use. Nothing to ask for.
         if proto_util::block_number(&approved_block.candidate.block) == 0 {
             return Ok(());
         }
+        let dag = self.block_dag_storage.get_representation()?;
+        self.fetch_floor_cache(approved_block, FloorCacheTarget::Window {
+            dag: &dag,
+            min: restored_min,
+            max: restored_max,
+        })
+        .await
+    }
+
+    async fn fetch_floor_cache(
+        &self,
+        approved_block: &ApprovedBlock,
+        target: FloorCacheTarget<'_>,
+    ) -> Result<(), CasperError> {
+        const ATTEMPTS: u32 = 30;
+        const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 
         let result: Result<bool, CasperError> = async {
-            let dag = self.block_dag_storage.get_representation()?;
             let Some(mut rx) = self.floor_cache_rx.lock().unwrap().take() else {
                 tracing::warn!("floor-cache receiver not available");
                 return Ok(false);
             };
+            let anchor = &approved_block.candidate.block.block_hash;
+            let preflight = matches!(target, FloorCacheTarget::Genesis);
             let mut after = None;
             loop {
-                let page = dag.scan_height_range(restored_min, restored_max, false, after.as_deref(), 1024)?;
-                let hashes = page.rows;
+                let (hashes, next) = match target {
+                    FloorCacheTarget::Genesis => (vec![anchor.clone()], None),
+                    FloorCacheTarget::Window { dag, min, max } => {
+                        let page = dag.scan_height_range(min, max, false, after.as_deref(), 1024)?;
+                        (page.rows, page.next)
+                    }
+                };
                 let solicited: HashSet<BlockHash> = hashes.iter().cloned().collect();
                 if !hashes.is_empty() {
                     let mut received = false;
@@ -1516,35 +1681,32 @@ impl<T: TransportLayer + Send + Sync + Clone> Initializing<T> {
                             .send_to_bootstrap(&self.rp_conf_ask, Arc::new(request.clone().to_proto()))
                             .await
                         {
+                            if preflight {
+                                rx.pending_genesis += 1;
+                            }
                             tracing::warn!(attempt, error = %e, "floor-cache request failed; retrying");
                             sleep(RESPONSE_TIMEOUT).await;
                             continue;
                         }
-                        match tokio::time::timeout(RESPONSE_TIMEOUT, rx.recv()).await {
+                        match rx.recv(anchor, &solicited, RESPONSE_TIMEOUT).await {
                             Ok(Some(response)) => {
                                 if !response.entries.is_empty()
                                     && !response.entries.iter().any(|entry| solicited.contains(&entry.block_hash))
                                 {
                                     continue;
                                 }
-                                // This node may already hold an identity, for example one
-                                // adopted from the bootstrap. A different shipped hash cannot
-                                // agree with it, and the record is write-once, so such a
-                                // hash is not recorded.
-                                if let Some(adopted) = self.rp_conf_ask.chain_id.get() {
-                                    if !response.genesis_hash.is_empty()
-                                        && response.genesis_hash != *adopted
-                                    {
-                                        tracing::warn!(
-                                            attempt,
-                                            shipped = %PrettyPrinter::build_string_bytes(&response.genesis_hash),
-                                            adopted = %PrettyPrinter::build_string_bytes(adopted),
-                                            "floor-cache response names a genesis hash other than this \
-                                             node's chain identity; ignoring it"
-                                        );
+                                if (preflight || !response.genesis_hash.is_empty())
+                                    && !self.valid_bootstrap_genesis_hash(&response.genesis_hash, attempt)
+                                {
+                                    continue;
+                                }
+                                let FloorCacheTarget::Window { dag, .. } = target else {
+                                    if !self.accept_bootstrap_genesis(response)? {
                                         continue;
                                     }
-                                }
+                                    install_slot(&self.floor_cache_rx, rx, "floor_cache_rx")?;
+                                    return Ok(true);
+                                };
                                 // The genesis hash rides the same trusted exchange:
                                 // a truncated node holds no height-0 block, and the
                                 // newly-bonded latest-message placeholder must be
@@ -1568,7 +1730,7 @@ impl<T: TransportLayer + Send + Sync + Clone> Initializing<T> {
                                     _ => false,
                                 };
                                 let written =
-                                    apply_floor_cache_entries(&dag, &solicited, response.entries)?;
+                                    apply_floor_cache_entries(dag, &solicited, response.entries)?;
                                 tracing::info!(
                                     written,
                                     requested = hashes.len(),
@@ -1584,13 +1746,16 @@ impl<T: TransportLayer + Send + Sync + Clone> Initializing<T> {
                                 return Ok(false);
                             }
                             Err(_) => {
+                                if preflight {
+                                    rx.pending_genesis += 1;
+                                }
                                 tracing::warn!(attempt, "floor-cache request timed out; retrying");
                             }
                         }
                     }
                     if !received { return Ok(false); }
                 }
-                after = page.next;
+                after = next;
                 if after.is_none() { break; }
             }
             Ok(true)
@@ -1598,6 +1763,11 @@ impl<T: TransportLayer + Send + Sync + Clone> Initializing<T> {
         .await;
 
         if !result? {
+            if matches!(target, FloorCacheTarget::Genesis) {
+                return Err(CasperError::RuntimeError(
+                    "The bootstrap did not supply genesis before DAG restore".to_string(),
+                ));
+            }
             tracing::warn!(
                 "Proceeding without the shipped floor cache: sibling-branch validation \
                  will re-derive finality gap-by-gap (slow, not wrong)"
@@ -2428,6 +2598,30 @@ mod tests {
     use super::*;
 
     fn hash(tag: &[u8]) -> BlockHash { BlockHash::from(tag.to_vec()) }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_window_reply_survives_a_lost_genesis_retry() {
+        let (tx, mut rx) = FloorCacheReceiver::channel();
+        let anchor = hash(b"anchor");
+        let page = HashSet::from([anchor.clone(), hash(b"parent")]);
+        let empty = FloorCacheResponse {
+            entries: vec![],
+            genesis_hash: hash(b"genesis"),
+            genesis_block: None,
+        };
+        let timeout = Duration::from_secs(10);
+        let start = tokio::time::Instant::now();
+        rx.pending_genesis = 1;
+        tx.send(empty.clone()).await.unwrap();
+        assert_eq!(
+            rx.recv(&anchor, &page, timeout).await.unwrap(),
+            Some(empty.clone())
+        );
+        assert_eq!(start.elapsed(), timeout);
+        tx.send(empty.clone()).await.unwrap();
+        assert_eq!(rx.recv(&anchor, &page, timeout).await.unwrap(), Some(empty));
+        assert_eq!(start.elapsed(), timeout);
+    }
 
     /// Shipped floor entries are written only for blocks this node asked about
     /// AND holds. Anything else in the response is a peer trying to seed

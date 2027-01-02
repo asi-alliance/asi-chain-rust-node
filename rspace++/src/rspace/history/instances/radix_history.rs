@@ -7,10 +7,11 @@ use std::sync::Arc;
 use shared::rust::ByteVector;
 use shared::rust::store::key_value_store::KeyValueStore;
 
-use crate::rspace::errors::{HistoryError, RadixTreeError};
+use crate::rspace::errors::{HistoryError, RadixTreeError, RootError};
 use crate::rspace::hashing::blake2b256_hash::Blake2b256Hash;
 use crate::rspace::history::history::{History, StagedHistory};
 use crate::rspace::history::history_action::{HistoryAction, HistoryActionTrait};
+use crate::rspace::history::prune_guard::PruneGuard;
 use crate::rspace::history::radix_tree::{Node, RadixTreeImpl, empty_node, hash_node};
 
 pub struct RadixHistory {
@@ -18,6 +19,7 @@ pub struct RadixHistory {
     root_node: Node,
     imple: RadixTreeImpl,
     store: Arc<dyn KeyValueStore>,
+    pub(crate) prune_guard: Arc<PruneGuard>,
 }
 
 impl RadixHistory {
@@ -33,7 +35,16 @@ impl RadixHistory {
             root_node: node,
             imple,
             store,
+            prune_guard: Arc::default(),
         })
+    }
+
+    fn walk_error(&self, error: RadixTreeError) -> HistoryError {
+        let RadixTreeError::MissingNode { ptr } = error else {
+            return error.into();
+        };
+        self.prune_guard.note_missing(&self.root_hash, ptr);
+        HistoryError::RootError(RootError::RootNotFound(self.root_hash.clone()))
     }
 
     /// The empty tree is never written to the store, so its root is the one
@@ -63,8 +74,9 @@ impl RadixHistory {
 
 impl History for RadixHistory {
     fn read(&self, key: ByteVector) -> Result<Option<ByteVector>, HistoryError> {
-        let read_result = self.imple.read(&self.root_node, key.as_slice())?;
-        Ok(read_result)
+        self.imple
+            .read(&self.root_node, key.as_slice())
+            .map_err(|error| self.walk_error(error))
     }
 
     fn process(&self, actions: Vec<HistoryAction>) -> Result<Box<dyn History>, HistoryError> {
@@ -80,7 +92,10 @@ impl History for RadixHistory {
             ));
         }
 
-        let new_root_node_opt = self.imple.make_actions(&self.root_node, actions)?;
+        let new_root_node_opt = self
+            .imple
+            .make_actions(&self.root_node, actions)
+            .map_err(|error| self.walk_error(error))?;
 
         match new_root_node_opt {
             Some(new_root_node) => {
@@ -95,6 +110,7 @@ impl History for RadixHistory {
                     root_node: new_root_node,
                     imple: new_imple,
                     store: self.store.clone(),
+                    prune_guard: self.prune_guard.clone(),
                 };
                 let nodes = self.imple.pending_writes()?;
 
@@ -109,6 +125,7 @@ impl History for RadixHistory {
                     root_node: self.root_node.clone(),
                     imple: RadixTreeImpl::new(self.store.clone()),
                     store: self.store.clone(),
+                    prune_guard: self.prune_guard.clone(),
                 }),
                 Vec::new(),
             )),
@@ -126,6 +143,7 @@ impl History for RadixHistory {
             root_node: node,
             imple,
             store: self.store.clone(),
+            prune_guard: self.prune_guard.clone(),
         }))
     }
 }

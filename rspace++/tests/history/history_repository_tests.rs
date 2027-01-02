@@ -483,6 +483,61 @@ async fn a_recorded_root_is_held_only_while_its_trie_is_stored() {
 }
 
 #[test]
+fn a_missing_radix_child_requires_the_owning_state_root() {
+    use rspace_plus_plus::rspace::history::history::History;
+    use rspace_plus_plus::rspace::history::history_action::{DeleteAction, HistoryAction};
+    use rspace_plus_plus::rspace::history::history_repository::{
+        HistoryRepositoryInstances, PREFIX_DATUM,
+    };
+    use rspace_plus_plus::rspace::history::radix_tree::{Item, try_decode};
+
+    let store: Arc<dyn KeyValueStore> = Arc::new(InMemoryKeyValueStore::new());
+    let repo = HistoryRepositoryInstances::<String, String, String, String>::lmdb_repository(
+        store.clone(),
+        Arc::new(InMemoryKeyValueStore::new()),
+        Arc::new(InMemoryKeyValueStore::new()),
+    )
+    .unwrap();
+    let (first, datum) = insert_datum(1);
+    let (second, _) = insert_datum(2);
+    let next = repo.checkpoint(vec![first, second]);
+    let root = next.root();
+    let key = hash(&datum.channel);
+    let bytes = store.get_one(&root.bytes()).unwrap().unwrap();
+    let node = try_decode(&bytes).unwrap();
+    let Item::NodePtr { ptr, .. } = &node[usize::from(PREFIX_DATUM)] else {
+        panic!("two data leaves must share a branch");
+    };
+    let child = store.get_one(ptr).unwrap().unwrap();
+    let reader = next.get_history_reader(&root).unwrap();
+    let history = HistoryInstances::create(root.clone(), store.clone()).unwrap();
+    store.delete(vec![ptr.clone()]).unwrap();
+
+    let error = reader.get_data(&key).unwrap_err();
+    assert_eq!(error, HistoryError::RootError(RootError::RootNotFound(root.clone())));
+    assert!(repo.root_recorded(&root).unwrap());
+    assert!(!repo.contains_root(&root).unwrap());
+    assert!(
+        !repo
+            .root_recorded(&Blake2b256Hash::from_bytes(ptr.clone()))
+            .unwrap()
+    );
+
+    let mut path = vec![PREFIX_DATUM];
+    path.extend(key.bytes());
+    let action = HistoryAction::Delete(DeleteAction { key: path });
+    assert!(matches!(
+        history.stage(vec![action]),
+        Err(HistoryError::RootError(RootError::RootNotFound(owner))) if owner == root
+    ));
+
+    store.put(vec![(ptr.clone(), child)]).unwrap();
+    assert!(repo.contains_root(&root).unwrap());
+    let restored = repo.get_history_reader(&root).unwrap();
+    assert_eq!(restored.get_data(&key).unwrap(), datum.data);
+}
+
+#[test]
 fn reset_writes_nothing_to_the_roots_store() {
     let history_store: Arc<dyn KeyValueStore> = Arc::new(InMemoryKeyValueStore::new());
     let roots_store: Arc<dyn KeyValueStore> = Arc::new(InMemoryKeyValueStore::new());

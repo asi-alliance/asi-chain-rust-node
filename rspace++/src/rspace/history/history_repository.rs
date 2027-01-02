@@ -13,7 +13,7 @@ use crate::rspace::history::history::{History, HistoryInstances};
 use crate::rspace::history::history_reader::HistoryReader;
 use crate::rspace::history::history_repository_impl::HistoryRepositoryImpl;
 use crate::rspace::history::instances::radix_history::RadixHistory;
-use crate::rspace::history::prune_guard::{PassStart, PruneGuard};
+use crate::rspace::history::prune_guard::PassStart;
 use crate::rspace::history::root_repository::RootRepository;
 use crate::rspace::history::roots_store::RootsStoreInstances;
 use crate::rspace::hot_store_action::HotStoreAction;
@@ -235,6 +235,7 @@ where
             roots_key_value_store.clone(),
         );
 
+        let prune_guard = history.prune_guard.clone();
         Ok(Box::new(HistoryRepositoryImpl {
             current_history: Arc::new(Mutex::new(Box::new(history))),
             roots_repository: Arc::new(Mutex::new(roots_repository)),
@@ -246,7 +247,7 @@ where
             history_kv_store: history_key_value_store,
             rspace_exporter: Arc::new(exporter),
             rspace_importer: Arc::new(importer),
-            prune_guard: Arc::new(PruneGuard::new()),
+            prune_guard,
             strict_missing_leaf,
             _marker: PhantomData,
         }))
