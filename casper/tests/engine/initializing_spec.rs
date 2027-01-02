@@ -1531,20 +1531,26 @@ async fn store_items_from_a_peer_that_was_not_asked_are_ignored() {
     InitializingSpec::after_each(&fixture);
 }
 
-async fn run_restore_that_cites_pruned_genesis(
+async fn run_truncated_restore(
     fixture: &TestFixture,
     answer_from: comm::rust::peer_node::PeerNode,
+    bond_at: Option<i64>,
     within: std::time::Duration,
 ) -> (bool, bool) {
     use casper::rust::engine::engine::Engine;
     use models::casper::BlockRequestProto;
     use models::rust::block_implicits::get_random_block;
     use models::rust::casper::protocol::casper_message::{
-        ApprovedBlockCandidate, BlockPrunedResponse, Justification,
+        ApprovedBlockCandidate, BlockPrunedResponse, Bond, FloorCacheResponse, Justification,
     };
     use rspace_plus_plus::rspace::shared::in_mem_store_manager::InMemoryStoreManager;
 
-    let genesis_hash = Bytes::from(vec![0xab; 32]);
+    let genesis_hash = if bond_at.is_some() {
+        fixture.genesis.block_hash.clone()
+    } else {
+        Bytes::from(vec![0xab; 32])
+    };
+    let newcomer = Bytes::from(vec![0x42; 65]);
     let own = fixture.validator_id.public_key.bytes.clone();
     let template = |number: i64, parent: Bytes, justifications: Vec<Justification>| {
         fixture.validator_id.sign_block(&get_random_block(
@@ -1559,21 +1565,31 @@ async fn run_restore_that_cites_pruned_genesis(
             Some(justifications),
             Some(vec![]),
             Some(vec![]),
-            Some(vec![]),
+            Some(if bond_at == Some(number) {
+                vec![Bond {
+                    validator: newcomer.clone(),
+                    stake: 100.into(),
+                }]
+            } else {
+                vec![]
+            }),
             Some(fixture.casper_shard_conf.shard_name.clone()),
             None,
         ))
     };
-    let cites_genesis = template(9_999, Bytes::from(vec![0xcd; 32]), vec![Justification {
-        validator: Bytes::from(vec![0x77; 65]),
-        latest_block_hash: genesis_hash.clone(),
+    let citations = if bond_at.is_some() {
+        vec![]
+    } else {
+        vec![Justification {
+            validator: Bytes::from(vec![0x77; 65]),
+            latest_block_hash: genesis_hash.clone(),
+        }]
+    };
+    let parent = template(9_999, Bytes::from(vec![0xcd; 32]), citations);
+    let anchor = template(10_000, parent.block_hash.clone(), vec![Justification {
+        validator: own,
+        latest_block_hash: parent.block_hash.clone(),
     }]);
-    let anchor = template(10_000, cites_genesis.block_hash.clone(), vec![
-        Justification {
-            validator: own,
-            latest_block_hash: cites_genesis.block_hash.clone(),
-        },
-    ]);
     let approved_block = ApprovedBlock {
         candidate: ApprovedBlockCandidate {
             block: anchor.clone(),
@@ -1595,7 +1611,7 @@ async fn run_restore_that_cites_pruned_genesis(
         fixture,
         the_init,
         Arc::new(EngineCell::init()),
-        dag_storage,
+        dag_storage.clone(),
     )
     .await
     .expect("Failed to create Initializing engine");
@@ -1621,6 +1637,9 @@ async fn run_restore_that_cites_pruned_genesis(
     let reached_floor_cache = tokio::time::timeout(within, async {
         let mut answered = 0;
         while floor_cache_requests(fixture) == 0 {
+            if bond_at.is_some() && restore.is_finished() {
+                panic!("restore stopped before requesting genesis for the silent validator");
+            }
             let requests = fixture.transport_layer.get_all_requests();
             let seen = requests.len();
             for request in requests.iter().skip(answered) {
@@ -1633,7 +1652,7 @@ async fn run_restore_that_cites_pruned_genesis(
                 let hash = BlockRequestProto::decode(packet.content.as_ref())
                     .expect("BlockRequest")
                     .hash;
-                let held = [&anchor, &cites_genesis]
+                let held = [&anchor, &parent]
                     .into_iter()
                     .find(|block| block.block_hash == hash);
                 let (from, answer) = match held {
@@ -1658,7 +1677,70 @@ async fn run_restore_that_cites_pruned_genesis(
     })
     .await
     .is_ok();
+    if bond_at.is_some() {
+        assert!(
+            reached_floor_cache,
+            "restore must request genesis before the bond"
+        );
+        assert!(dag_storage.last_finalized_block().is_none());
+        let mut requests = 1;
+        if bond_at == Some(9_999) {
+            fixture
+                .rp_conf_ask
+                .chain_id
+                .set_once(genesis_hash.clone())
+                .unwrap();
+            respond_with_floor_cache(&engine, stranger(), genesis_hash.clone()).await;
+            respond_with_floor_cache(&engine, fixture.local.clone(), Bytes::from(vec![0x11; 32]))
+                .await;
+            requests += 1;
+            wait_for_floor_cache_requests(fixture, requests).await;
+            let mut corrupt = fixture.genesis.clone();
+            corrupt.body.state.post_state_hash = Bytes::from(vec![0xfe; 32]);
+            engine
+                .handle(
+                    fixture.local.clone(),
+                    CasperMessage::FloorCacheResponse(FloorCacheResponse {
+                        entries: vec![],
+                        genesis_hash: genesis_hash.clone(),
+                        genesis_block: Some(corrupt),
+                    }),
+                )
+                .await
+                .unwrap();
+            requests += 1;
+            wait_for_floor_cache_requests(fixture, requests).await;
+            assert!(dag_storage.genesis_hash().unwrap().is_none());
+            assert!(dag_storage.last_finalized_block().is_none());
+        }
+        engine
+            .handle(
+                fixture.local.clone(),
+                CasperMessage::FloorCacheResponse(FloorCacheResponse {
+                    entries: vec![],
+                    genesis_hash: genesis_hash.clone(),
+                    genesis_block: (bond_at == Some(9_999)).then(|| fixture.genesis.clone()),
+                }),
+            )
+            .await
+            .unwrap();
+        wait_for_floor_cache_requests(fixture, requests + 1).await;
+        let dag = dag_storage.get_representation().unwrap();
+        assert!(dag.contains(&anchor.block_hash).unwrap());
+        assert!(dag.contains(&parent.block_hash).unwrap());
+        assert_eq!(dag.last_finalized_block(), anchor.block_hash);
+        assert_eq!(dag.contains(&genesis_hash).unwrap(), bond_at == Some(9_999));
+        assert_eq!(
+            dag.latest_message_hash(&newcomer),
+            Some(genesis_hash.clone())
+        );
+        assert_eq!(dag_storage.genesis_hash().unwrap(), Some(genesis_hash));
+        restore.abort();
+        return (true, false);
+    }
     let restarted = reached_floor_cache && {
+        respond_with_floor_cache(&engine, fixture.local.clone(), genesis_hash.clone()).await;
+        wait_for_floor_cache_requests(fixture, 2).await;
         respond_with_floor_cache(&engine, fixture.local.clone(), genesis_hash).await;
         tokio::time::timeout(within, async {
             while !fixture
@@ -1681,14 +1763,33 @@ async fn run_restore_that_cites_pruned_genesis(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restore_seeds_a_silent_bond_before_the_first_dag_insert() {
+    crate::init_logger();
+    for height in [9_999, 10_000] {
+        let mut fixture = TestFixture::new().await;
+        fixture.casper_shard_conf.max_parent_depth = 25;
+        InitializingSpec::before_each(&fixture);
+        run_truncated_restore(
+            &fixture,
+            fixture.local.clone(),
+            Some(height),
+            std::time::Duration::from_secs(30),
+        )
+        .await;
+        InitializingSpec::after_each(&fixture);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restore_that_cites_pruned_genesis_fails_once_nobody_ships_the_block() {
     let mut fixture = TestFixture::new().await;
     fixture.casper_shard_conf.max_parent_depth = 25;
     InitializingSpec::before_each(&fixture);
     let bootstrap = fixture.local.clone();
-    let (reached_floor_cache, restarted) = run_restore_that_cites_pruned_genesis(
+    let (reached_floor_cache, restarted) = run_truncated_restore(
         &fixture,
         bootstrap,
+        None,
         std::time::Duration::from_secs(60),
     )
     .await;
@@ -1708,9 +1809,10 @@ async fn a_pruned_answer_from_a_peer_that_is_not_the_bootstrap_is_ignored() {
     let mut fixture = TestFixture::new().await;
     fixture.casper_shard_conf.max_parent_depth = 25;
     InitializingSpec::before_each(&fixture);
-    let (reached_floor_cache, _) = run_restore_that_cites_pruned_genesis(
+    let (reached_floor_cache, _) = run_truncated_restore(
         &fixture,
         stranger(),
+        None,
         std::time::Duration::from_secs(20),
     )
     .await;

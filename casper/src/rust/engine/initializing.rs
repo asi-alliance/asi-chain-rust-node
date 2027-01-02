@@ -159,6 +159,16 @@ fn install_slot<V>(slot: &Arc<Mutex<Option<V>>>, value: V, name: &str) -> Result
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum FloorCacheTarget<'a> {
+    Genesis,
+    Window {
+        dag: &'a KeyValueDagRepresentation,
+        min: i64,
+        max: i64,
+    },
+}
+
 /// Scala equivalent: `class Initializing[F[_]](...) extends Engine[F]`
 ///
 /// Initializing engine makes sure node receives Approved State and transitions to Running after
@@ -1293,6 +1303,10 @@ impl<T: TransportLayer + Send + Sync + Clone> Initializing<T> {
                 "LFS block download did not store the approved anchor".to_string(),
             )
         })?;
+        if start_block_number > 0 {
+            self.prepare_restore_genesis(approved_block, st.height_map.get(&0))
+                .await?;
+        }
         self.block_dag_storage.insert(
             &stored_anchor,
             block_storage::rust::dag::block_dag_key_value_storage::InsertMode::Approved,
@@ -1463,6 +1477,72 @@ impl<T: TransportLayer + Send + Sync + Clone> Initializing<T> {
 
     fn validate_block(&self, block: &BlockMessage) -> bool { Validate::historical_block(block) }
 
+    async fn prepare_restore_genesis(
+        &self,
+        anchor: &ApprovedBlock,
+        downloaded: Option<&HashSet<BlockHash>>,
+    ) -> Result<(), CasperError> {
+        let dag = &self.block_dag_storage;
+        let identity = &self.rp_conf_ask.chain_id;
+        let held = dag.genesis_hash()?;
+        if let Some(genesis) = &held {
+            publish_chain_identity(Ok(Some(genesis.clone())), identity)?;
+        }
+        if let Some(hashes) = downloaded {
+            let hash = hashes
+                .iter()
+                .next()
+                .filter(|_| hashes.len() == 1)
+                .ok_or_else(|| {
+                    CasperError::RuntimeError(
+                        "Expected one genesis in the restore window".to_string(),
+                    )
+                })?;
+            let genesis = self.block_store.get(hash)?.ok_or_else(|| {
+                CasperError::BlockNotHeld(
+                    hash.clone(),
+                    MissingBlockContext::new("restored genesis"),
+                )
+            })?;
+            if proto_util::block_number(&genesis) != 0
+                || genesis.block_hash != *hash
+                || !self.validate_block(&genesis)
+            {
+                return Err(CasperError::RuntimeError(
+                    "Invalid restored genesis".to_string(),
+                ));
+            }
+            publish_chain_identity(Ok(Some(hash.clone())), identity)?;
+            dag.record_genesis_hash(hash.clone())?;
+        } else if held.is_none() {
+            self.fetch_floor_cache(anchor, FloorCacheTarget::Genesis)
+                .await?;
+            establish_chain_identity(dag, identity)?;
+        }
+        Ok(())
+    }
+
+    fn accept_bootstrap_genesis(&self, response: FloorCacheResponse) -> Result<bool, CasperError> {
+        let hash = response.genesis_hash;
+        if hash.len() != models::rust::block_hash::LENGTH {
+            return Ok(false);
+        }
+        if let Some(block) = response.genesis_block {
+            if proto_util::block_number(&block) != 0
+                || !receive_shipped_genesis(
+                    &self.block_dag_storage,
+                    &self.block_store,
+                    &hash,
+                    block,
+                )?
+            {
+                return Ok(false);
+            }
+        }
+        self.block_dag_storage.record_genesis_hash(hash)?;
+        Ok(true)
+    }
+
     /// Receive finality for the restored window instead of re-deriving it.
     ///
     /// `floor_of_block` recurses until a CACHED floor or genesis, and a
@@ -1484,26 +1564,45 @@ impl<T: TransportLayer + Send + Sync + Clone> Initializing<T> {
         restored_min: i64,
         restored_max: i64,
     ) -> Result<(), CasperError> {
-        const ATTEMPTS: u32 = 30;
-        const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
-
         // A genesis-anchored restore holds a parentless root, so every floor
         // derivation terminates locally — the same discriminator guard_deferral
         // and the settled door use. Nothing to ask for.
         if proto_util::block_number(&approved_block.candidate.block) == 0 {
             return Ok(());
         }
+        let dag = self.block_dag_storage.get_representation()?;
+        self.fetch_floor_cache(approved_block, FloorCacheTarget::Window {
+            dag: &dag,
+            min: restored_min,
+            max: restored_max,
+        })
+        .await
+    }
+
+    async fn fetch_floor_cache(
+        &self,
+        approved_block: &ApprovedBlock,
+        target: FloorCacheTarget<'_>,
+    ) -> Result<(), CasperError> {
+        const ATTEMPTS: u32 = 30;
+        const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 
         let result: Result<bool, CasperError> = async {
-            let dag = self.block_dag_storage.get_representation()?;
             let Some(mut rx) = self.floor_cache_rx.lock().unwrap().take() else {
                 tracing::warn!("floor-cache receiver not available");
                 return Ok(false);
             };
             let mut after = None;
             loop {
-                let page = dag.scan_height_range(restored_min, restored_max, false, after.as_deref(), 1024)?;
-                let hashes = page.rows;
+                let (hashes, next) = match target {
+                    FloorCacheTarget::Genesis => {
+                        (vec![approved_block.candidate.block.block_hash.clone()], None)
+                    }
+                    FloorCacheTarget::Window { dag, min, max } => {
+                        let page = dag.scan_height_range(min, max, false, after.as_deref(), 1024)?;
+                        (page.rows, page.next)
+                    }
+                };
                 let solicited: HashSet<BlockHash> = hashes.iter().cloned().collect();
                 if !hashes.is_empty() {
                     let mut received = false;
@@ -1545,6 +1644,13 @@ impl<T: TransportLayer + Send + Sync + Clone> Initializing<T> {
                                         continue;
                                     }
                                 }
+                                let FloorCacheTarget::Window { dag, .. } = target else {
+                                    if !self.accept_bootstrap_genesis(response)? {
+                                        continue;
+                                    }
+                                    install_slot(&self.floor_cache_rx, rx, "floor_cache_rx")?;
+                                    return Ok(true);
+                                };
                                 // The genesis hash rides the same trusted exchange:
                                 // a truncated node holds no height-0 block, and the
                                 // newly-bonded latest-message placeholder must be
@@ -1568,7 +1674,7 @@ impl<T: TransportLayer + Send + Sync + Clone> Initializing<T> {
                                     _ => false,
                                 };
                                 let written =
-                                    apply_floor_cache_entries(&dag, &solicited, response.entries)?;
+                                    apply_floor_cache_entries(dag, &solicited, response.entries)?;
                                 tracing::info!(
                                     written,
                                     requested = hashes.len(),
@@ -1590,7 +1696,7 @@ impl<T: TransportLayer + Send + Sync + Clone> Initializing<T> {
                     }
                     if !received { return Ok(false); }
                 }
-                after = page.next;
+                after = next;
                 if after.is_none() { break; }
             }
             Ok(true)
@@ -1598,6 +1704,11 @@ impl<T: TransportLayer + Send + Sync + Clone> Initializing<T> {
         .await;
 
         if !result? {
+            if matches!(target, FloorCacheTarget::Genesis) {
+                return Err(CasperError::RuntimeError(
+                    "The bootstrap did not supply genesis before DAG restore".to_string(),
+                ));
+            }
             tracing::warn!(
                 "Proceeding without the shipped floor cache: sibling-branch validation \
                  will re-derive finality gap-by-gap (slow, not wrong)"
